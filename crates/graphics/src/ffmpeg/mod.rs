@@ -2,6 +2,7 @@
 use anyhow::{Context, Result};
 use ffmpeg_next::{ffi, frame};
 
+pub mod cef;
 pub mod compositor;
 mod execution;
 pub mod sources;

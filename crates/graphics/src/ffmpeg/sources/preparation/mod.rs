@@ -18,9 +18,13 @@ use crate::{ffmpeg::execution, surface::Alpha};
 use self::{
     color::ColorConversion,
     resize::RgbaResizer,
-    rgba::{associate, attach_alpha, to_yuva},
+    rgba::{associate, attach_alpha, crop_rgba64, to_yuva},
     scaler::Scaler,
 };
+
+/// Source-relative crop rectangle in pixels: x, y, width, height. It is applied
+/// in the RGBA conversion domain, before the surface is scaled to its size.
+pub type Crop = (u32, u32, u32, u32);
 
 /// The cached CPU adapter accepts encoded premultiplication. The scene-level
 /// alpha enum remains independent of this backend and its SDR conversion policy.
@@ -94,6 +98,37 @@ impl SourcePreparation {
         size: (u32, u32),
         execution: PreparationExecution<'_>,
     ) -> Result<frame::Video> {
+        self.prepare_cropped_with_execution(source, auxiliary, alpha, size, execution, None)
+    }
+
+    /// Prepare with a source-relative crop rectangle applied before scaling.
+    pub fn prepare_cropped(
+        &mut self,
+        source: &frame::Video,
+        auxiliary: Option<&frame::Video>,
+        alpha: Alpha,
+        size: (u32, u32),
+        crop: Crop,
+    ) -> Result<frame::Video> {
+        self.prepare_cropped_with_execution(
+            source,
+            auxiliary,
+            alpha,
+            size,
+            PreparationExecution::Adaptive,
+            Some(crop),
+        )
+    }
+
+    pub fn prepare_cropped_with_execution(
+        &mut self,
+        source: &frame::Video,
+        auxiliary: Option<&frame::Video>,
+        alpha: Alpha,
+        size: (u32, u32),
+        execution: PreparationExecution<'_>,
+        crop: Option<Crop>,
+    ) -> Result<frame::Video> {
         let reference =
             matches!(execution, PreparationExecution::Reference) || cfg!(target_endian = "big");
         ensure!(
@@ -112,6 +147,26 @@ impl SourcePreparation {
                 && source.height() <= 8192,
             "invalid graphics source dimensions"
         );
+        if let Some((x, y, width, height)) = crop {
+            ensure!(
+                width >= 2
+                    && height >= 2
+                    && width <= 8192
+                    && height <= 8192
+                    && width.is_multiple_of(2)
+                    && height.is_multiple_of(2),
+                "invalid graphics crop dimensions"
+            );
+            ensure!(
+                u64::from(x) + u64::from(width) <= u64::from(source.width())
+                    && u64::from(y) + u64::from(height) <= u64::from(source.height()),
+                "graphics crop exceeds the source dimensions"
+            );
+        }
+        let cropped_dimensions = crop.map_or(
+            (source.width(), source.height()),
+            |(_, _, width, height)| (width, height),
+        );
         if let Some(mask) = auxiliary {
             ensure!(
                 mask.width() == source.width() && mask.height() == source.height(),
@@ -125,12 +180,13 @@ impl SourcePreparation {
             );
         }
 
-        self.optimized
-            .reset_geometry((source.width(), source.height()), size);
-        let resize = size != (source.width(), source.height());
+        self.optimized.reset_geometry(cropped_dimensions, size);
+        let resize = size != cropped_dimensions;
         let has_alpha = auxiliary.is_some() || color::has_alpha(source);
+        let cropped = crop.is_some();
 
-        if alpha == Alpha::Straight
+        if !cropped
+            && alpha == Alpha::Straight
             && (!resize || !has_alpha || matches!(execution, PreparationExecution::Standard))
         {
             let mut output = self.direct.run(source, Pixel::YUVA420P, size, None)?;
@@ -149,7 +205,7 @@ impl SourcePreparation {
             alpha != Alpha::PremultipliedLinear,
             "linear-premultiplied graphics require a linear color preparation policy"
         );
-        let source_pixels = u64::from(source.width()) * u64::from(source.height());
+        let source_pixels = u64::from(cropped_dimensions.0) * u64::from(cropped_dimensions.1);
         let target_pixels = u64::from(size.0) * u64::from(size.1);
         ensure!(
             source_pixels * 10
@@ -160,6 +216,9 @@ impl SourcePreparation {
                 } else {
                     0
                 }
+                + crop.map_or(0, |(_, _, width, height)| {
+                    u64::from(width) * u64::from(height) * 16
+                })
                 <= 256 * 1024 * 1024,
             "alpha preparation workspace exceeds 256 MiB; reduce source size"
         );
@@ -191,6 +250,10 @@ impl SourcePreparation {
                 None,
             )?;
             attach_alpha(&mask, &mut rgb);
+        }
+
+        if let Some((x, y, width, height)) = crop {
+            rgb = crop_rgba64(&rgb, x, y, width, height)?;
         }
 
         let permit = if matches!(execution, PreparationExecution::Adaptive)

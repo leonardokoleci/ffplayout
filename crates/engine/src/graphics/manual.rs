@@ -520,6 +520,7 @@ mod tests {
                 AnimationOptions {
                     high_quality: true,
                     size: Some((32, 16)),
+                    crop: None,
                     repeat: Repeat::Forever,
                     completion: Completion::Hide,
                 },

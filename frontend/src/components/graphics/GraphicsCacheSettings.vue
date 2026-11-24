@@ -10,6 +10,7 @@ const config = useConfig()
 const auth = useAuth()
 const channel = computed(() => config.channels[config.i]?.id)
 const cache = ref(128)
+const browser = ref('')
 const loaded = ref(false)
 const busy = ref(false)
 const saved = ref(false)
@@ -34,6 +35,7 @@ watch(
             const actual = await authFetch<PlayoutConfigExt>(`/api/playout/config/${id}`, { signal: controller.signal })
             if (version !== generation) return
             cache.value = actual.processing.graphics_cache_mib
+            browser.value = actual.processing.graphics_browser ?? ''
             loaded.value = true
         } catch (reason) {
             if (!controller.signal.aborted && version === generation)
@@ -48,6 +50,7 @@ async function save() {
     const version = generation
     const id = channel.value
     const submitted = cache.value
+    const submittedBrowser = browser.value.trim()
     busy.value = true
     saved.value = false
     error.value = ''
@@ -57,12 +60,18 @@ async function save() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 ...config.playoutSaved,
-                processing: { ...config.playoutSaved.processing, graphics_cache_mib: submitted },
+                processing: {
+                    ...config.playoutSaved.processing,
+                    graphics_cache_mib: submitted,
+                    graphics_browser: submittedBrowser || null,
+                },
             }),
         })
         if (version !== generation) return
         config.playoutSaved.processing.graphics_cache_mib = submitted
         config.playout.processing.graphics_cache_mib = submitted
+        config.playoutSaved.processing.graphics_browser = submittedBrowser || null
+        config.playout.processing.graphics_browser = submittedBrowser || null
         saved.value = true
     } catch (reason) {
         if (version === generation) error.value = reason instanceof Error ? reason.message : String(reason)
@@ -91,6 +100,16 @@ async function save() {
                         class="input input-sm w-36"
                     />
                     <span class="text-xs">{{ t('graphicsPage.animationCacheHelp') }}</span>
+                </label>
+                <label class="fieldset">
+                    <span>{{ t('graphicsPage.browserExecutable') }}</span>
+                    <input
+                        v-model="browser"
+                        type="text"
+                        :placeholder="t('graphicsPage.browserExecutablePlaceholder')"
+                        class="input input-sm w-full"
+                    />
+                    <span class="text-xs">{{ t('graphicsPage.browserExecutableHelp') }}</span>
                 </label>
                 <button type="submit" class="btn btn-sm btn-primary w-fit">{{ t('config.save') }}</button>
             </fieldset>

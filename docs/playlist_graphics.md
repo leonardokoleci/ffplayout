@@ -118,6 +118,7 @@ by `at`; equal-time actions retain declaration order.
 | --- | --- | --- |
 | `position` | `[0, 0]` | `[x, y]` in program-canvas pixels. Negative positions are clipped; YUV420 aligns placement to even pixels. |
 | `size` | native size | Prepared `[width, height]`, both even and within 2..8192. Both axes are explicit; a different aspect ratio stretches the image. Odd native PNGs are transparently padded at the right/bottom before YUV conversion/scaling. |
+| `crop` | omitted | Source-relative `[x, y, width, height]` in pixels; only the region is decoded into the surface. Width/height are even and within 2..8192; the region must fit the decoded source (for HTML, the rendered viewport). With `size` the region scales to it; without, the surface keeps the region's native size. For HTML, `size` remains the viewport and the cropped region is shown at its native pixel size. Requires a new take to apply. |
 | `high_quality` | `true` | Alpha-correct source scaling for cleaner edges. Disable for faster straight-alpha scaling. Premultiplied sources are normalized in both modes. Applies when preparing a new take/clip. |
 | `opacity` | `1.0` | Base opacity in `[0, 1]`, multiplied once with fade opacity and image alpha. |
 | `z_index` | `0` | Higher values draw above lower values; ties sort by layer ID. |
@@ -201,6 +202,45 @@ without a suitable image stays hidden until its current phase is available;
 existing presentations retain their last ready image during a seek. Selected images are frozen
 before output fan-out, so delayed encoders receive the same program frame.
 
+## HTML sources
+
+A `take` source ending in `.html`/`.htm`, or any `http://`/`https://` URL, is
+rendered as a live web page by a headless browser (Chrome, Chromium or Edge must
+be installed). The page executes like in a real browser, including CSS
+animations, JavaScript, web fonts and remote assets, and is captured
+continuously while its layer is visible:
+
+```json
+{
+  "at": 0,
+  "action": "take",
+  "layer": 110,
+  "source": "https://example.com/overlay.html",
+  "size": [640, 160],
+  "position": [320, 540],
+  "fade_in": 0.4,
+  "fade_out": 0.4
+}
+```
+
+- `size` is the browser viewport and the prepared surface; it defaults to
+  1280x720 and must be even. Position, opacity, z-index, fades, update/stop,
+  visibility and clear work exactly like for images. `source_repeat` and
+  `source_end` are ignored: a page plays indefinitely until its clip ends.
+- The page background is transparent, so CSS can composite over the video; an
+  opaque page shows its own background. Local files must stay inside channel
+  storage and are opened as `file://` URLs.
+- Every HTML layer runs its own headless browser process, which terminates with
+  the clip or channel. Only visible layers capture frames; capture is paced
+  (~40 Hz maximum), so rendering cost scales with visible HTML layers, not
+  playlist length.
+- The browser executable is detected automatically. Set **Processing →
+  `graphics_browser`** (or the `FFP_HTML_BROWSER` environment variable) to an
+  explicit path. If no browser is available the take is omitted like any other
+  bad source.
+- A slow or unreachable page shows its last captured frame (or hides during its
+  entrance until the first frame is ready) and never stops playout.
+
 ## Preparation, errors and limits
 
 Preparation runs in the background with at most two active scene-preparation jobs
@@ -220,7 +260,7 @@ blocking jobs retain their resource reservations until they actually exit.
 Streaming assets have separate tracked decoder tasks.
 
 Only regular local files within channel storage are accepted, including symlink
-containment checks. GIF, AVIF and video containers MOV/MP4, Matroska/WebM, AVI and MPEG-TS are accepted through restricted file-only demuxing. Remote URLs, nested playlists, animated PNGs, SVG and templates remain unsupported. Program logos use the same source preparation; see [supported alpha formats](animated_logos.md).
+containment checks. GIF, AVIF and video containers MOV/MP4, Matroska/WebM, AVI and MPEG-TS are accepted through restricted file-only demuxing. Remote URLs are only accepted for [HTML sources](#html-sources); nested playlists, animated PNGs, SVG and templates remain unsupported. Program logos use the same source preparation; see [supported alpha formats](animated_logos.md).
 
 Per occurrence: 256 events, 32 active layers, 64 unique path/size/source-playback combinations,
 4096 retained scene-history nodes, and a 256 MiB scene admission budget, also subject to the shared channel budget.

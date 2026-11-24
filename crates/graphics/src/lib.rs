@@ -2,6 +2,8 @@
 //! No dependency on application playlists, output destinations or the engine crate.
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
+#[cfg(feature = "ffmpeg")]
+pub use ffmpeg::cef::handle_cef_subprocess;
 pub mod layout;
 pub mod rendering;
 pub mod resources;

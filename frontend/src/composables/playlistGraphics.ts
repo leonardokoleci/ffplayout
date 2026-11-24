@@ -10,6 +10,7 @@ export interface GraphicEvent {
     source?: string
     high_quality?: boolean
     size?: [number, number] | null
+    crop?: [number, number, number, number] | null
     position?: [number, number] | null
     opacity?: number | null
     z_index?: number | null
@@ -50,6 +51,13 @@ export function readGraphicEvents(value: unknown): GraphicEvent[] | undefined {
         )
             return undefined
         if (
+            item.crop != null &&
+            (!Array.isArray(item.crop) ||
+                item.crop.length !== 4 ||
+                item.crop.some((part: unknown) => typeof part !== 'number'))
+        )
+            return undefined
+        if (
             item.action === 'take' &&
             ['position', 'opacity', 'z_index', 'fade_in', 'fade_out', 'pause'].some((key) => item[key] === null)
         )
@@ -66,6 +74,20 @@ export function readGraphicEvents(value: unknown): GraphicEvent[] | undefined {
         if (item.source_end !== undefined && !['hide', 'hold_last'].includes(item.source_end)) return undefined
     }
     return value as GraphicEvent[]
+}
+
+/** Clamp an HTML crop region to the rendered viewport; regions stay even-sized. */
+export function clampHtmlCrop(
+    crop: readonly [number, number, number, number],
+    viewport: readonly [number, number],
+): [number, number, number, number] {
+    const evenFloor = (value: number) => Math.max(2, Math.floor(value / 2) * 2)
+    const width = Math.min(evenFloor(viewport[0]), Math.max(2, Math.round(crop[2] / 2) * 2))
+    const height = Math.min(evenFloor(viewport[1]), Math.max(2, Math.round(crop[3] / 2) * 2))
+    const x = Math.max(0, Math.min(Math.round(crop[0]), viewport[0] - width))
+    const y = Math.max(0, Math.min(Math.round(crop[1]), viewport[1] - height))
+
+    return [x, y, width, height]
 }
 
 export function newGraphicEvent(action: GraphicAction, at = 0, layer = 1): GraphicEvent {
@@ -146,6 +168,7 @@ export function validateGraphicEvents(events: GraphicEvent[], clipDuration = Inf
         if (event.action === 'take') {
             if (typeof event.source !== 'string') add(index, 'source')
             if (event.size != null && !event.size.every((v) => integer(v, 0, 0xffff_ffff))) add(index, 'size')
+            if (event.crop != null && !event.crop.every((v) => integer(v, 0, 0xffff_ffff))) add(index, 'crop')
             if (
                 ![
                     event.fade_in ?? 0,
@@ -161,8 +184,11 @@ export function validateGraphicEvents(events: GraphicEvent[], clipDuration = Inf
         if (issues.length > structuralStart || at >= clipEnd) return
         if (event.opacity != null && (event.opacity < 0 || event.opacity > 1)) add(index, 'opacity')
         if (event.action === 'take') {
-            if (!event.source!.trim() || event.source!.includes('://')) add(index, 'source')
+            if (!event.source!.trim() || (event.source!.includes('://') && !/^https?:\/\//i.test(event.source!)))
+                add(index, 'source')
             if (event.size != null && !event.size.every((v) => integer(v, 2, 8192) && v % 2 === 0)) add(index, 'size')
+            if (event.crop != null && ![event.crop[2], event.crop[3]].every((v) => integer(v, 2, 8192) && v % 2 === 0))
+                add(index, 'crop')
             if (
                 ![event.fade_in ?? 0, event.fade_out ?? 0, event.pause ?? 0].every(time) ||
                 (event.hold != null && !time(event.hold)) ||

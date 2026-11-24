@@ -64,6 +64,8 @@ pub static MAX_BLOCKING_THREADS: LazyLock<usize> =
     LazyLock::new(|| env_parse_or("MAX_BLOCKING_THREADS", 16));
 
 fn main() -> Result<(), ProcessError> {
+    ff_graphics::handle_cef_subprocess();
+
     #[cfg(feature = "dev-metrics")]
     tracing_subscriber::registry()
         // Do not install console_subscriber's formatting layer. Winit emits

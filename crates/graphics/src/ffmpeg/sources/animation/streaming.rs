@@ -320,7 +320,7 @@ fn run(
     input_options.set("protocol_whitelist", "file");
     input_options.set("format_whitelist", "gif,mov,matroska,webm,avi,mpegts");
     let input = format::input_with_dictionary(&path, input_options)?;
-    let mut decoder = LogoDecoder::new(input, style, 2, 2)?;
+    let mut decoder = LogoDecoder::new(input, style, 2, 2, options.crop)?;
     decoder.set_high_quality(options.high_quality);
     decoder.initialize_origin(|| stop.is_cancelled())?;
     let mut cache = Frames::new();

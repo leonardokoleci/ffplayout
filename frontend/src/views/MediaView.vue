@@ -122,7 +122,6 @@ function selectFiles(element: any, event: MouseEvent) {
     } else {
         mediaStore.selectedFiles = [element.name]
     }
-
 }
 
 // A drag that starts on a selected row carries the whole selection.
@@ -504,15 +503,8 @@ function onPaneDrop(event: DragEvent) {
                         <MediaQuickAccess :drop-files="dropUploadFiles" />
                     </Pane>
                     <Pane class="h-full bg-base-300!" :class="horizontal ? 'rounded-b' : 'rounded-e'">
-                        <div
-                            class="relative h-full overflow-y-auto"
-                            @drop="onPaneDrop"
-                            @dragover.prevent
-                        >
-                            <table
-                                v-if="mediaStore.folderTree.parent"
-                                class="table table-zebra table-fixed"
-                            >
+                        <div class="relative h-full overflow-y-auto" @drop="onPaneDrop" @dragover.prevent>
+                            <table v-if="mediaStore.folderTree.parent" class="table table-zebra table-fixed">
                                 <tbody>
                                     <tr
                                         v-for="folder in mediaStore.folderTree.folders"

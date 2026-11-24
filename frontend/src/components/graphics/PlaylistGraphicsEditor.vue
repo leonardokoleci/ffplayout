@@ -4,10 +4,17 @@ import { useGraphicMetadata } from '@/composables/graphicMetadata'
 import GraphicSourceInfo from './GraphicSourceInfo.vue'
 import { useI18n } from 'vue-i18n'
 import GraphicPositionEditor from '@/components/graphics/GraphicPositionEditor.vue'
+import GraphicCropEditor from '@/components/graphics/GraphicCropEditor.vue'
 import { useConfig } from '@/stores/config'
 import FileBrowserModal from '@/components/utils/FileBrowserModal.vue'
 import type { BrowserLoader } from '@/composables/fileBrowser'
-import { graphicActions, newGraphicEvent, type GraphicAction, type GraphicEvent } from '@/composables/playlistGraphics'
+import {
+    graphicActions,
+    newGraphicEvent,
+    clampHtmlCrop,
+    type GraphicAction,
+    type GraphicEvent,
+} from '@/composables/playlistGraphics'
 import { usePlaylistGraphicsValidation } from '@/composables/playlistGraphicsValidation'
 
 const model = defineModel<unknown>()
@@ -19,6 +26,8 @@ const props = defineProps<{
     embedded?: boolean
     fixedLayer?: boolean
     canvasOverride?: [number, number]
+    /** Leave positioning to a shared stage instead of an embedded preview. */
+    hidePositionEditor?: boolean
 }>()
 const emit = defineEmits<{ validity: [valid: boolean] }>()
 const { t } = useI18n()
@@ -39,7 +48,23 @@ const browsing = ref<number>()
 const beyondEnd = computed(() => events.value?.some((event) => event.at >= props.duration))
 const repeats = ['repeat', 'source_repeat'] as const
 const transitions = ['fade_in', 'duration', 'fade_out', 'pause'] as const
-const extensions = ['png', 'gif', 'avif', 'mov', 'qt', 'mp4', 'm4v', 'mkv', 'webm', 'avi', 'ts', 'm2ts', 'mts']
+const extensions = [
+    'png',
+    'gif',
+    'avif',
+    'mov',
+    'qt',
+    'mp4',
+    'm4v',
+    'mkv',
+    'webm',
+    'avi',
+    'ts',
+    'm2ts',
+    'mts',
+    'html',
+    'htm',
+]
 
 const sourcePath = computed(() => {
     const event = selected.value === undefined ? undefined : events.value?.[selected.value]
@@ -94,6 +119,57 @@ function pair(index: number, key: 'size' | 'position', axis: number, value: numb
     const tuple = [...(events.value![index][key] ?? [0, 0])] as [number, number]
     tuple[axis] = value
     update(index, { [key]: tuple })
+}
+
+function crop(index: number, axis: number, value: number) {
+    const tuple = [...(events.value![index].crop ?? [0, 0, 0, 0])] as [number, number, number, number]
+    tuple[axis] = value
+    update(index, { crop: tuple })
+}
+
+function isHtml(source?: string) {
+    return !!source && (/^https?:\/\//i.test(source.trim()) || /\.html?$/i.test(source.trim()))
+}
+
+/** The preview frame a crop region is chosen in: the media size or the HTML viewport. */
+function cropSourceSize(event: GraphicEvent): [number, number] | undefined {
+    if (isHtml(event.source)) return [event.size?.[0] ?? 1280, event.size?.[1] ?? 720]
+    const info = mediaInfo.value as { width?: number; height?: number } | undefined
+
+    return info?.width && info?.height ? [info.width, info.height] : undefined
+}
+
+function toggleCrop(index: number, enabled: boolean) {
+    const event = events.value![index]
+    const info = mediaInfo.value as { width?: number; height?: number } | undefined
+    let width = 64
+    let height = 64
+    if (isHtml(event.source)) {
+        width = Math.min(8192, Math.max(2, Math.floor((event.size?.[0] ?? 1280) / 2) * 2))
+        height = Math.min(8192, Math.max(2, Math.floor((event.size?.[1] ?? 720) / 2) * 2))
+    } else if (info?.width && info?.height) {
+        width = Math.min(8192, Math.max(2, Math.floor(info.width / 2) * 2))
+        height = Math.min(8192, Math.max(2, Math.floor(info.height / 2) * 2))
+    }
+    optional(index, 'crop', enabled, event.crop ?? [0, 0, width, height])
+}
+
+/**
+ * Stage layout for HTML sources: `size` is the viewport, so resizing the
+ * placed region adjusts the crop rectangle instead of the page viewport.
+ */
+function layout(index: number, value: { position?: [number, number]; size?: [number, number] }) {
+    const event = events.value![index]
+    if (isHtml(event.source) && event.crop != null && value.size) {
+        const viewport = event.size ?? ([1280, 720] as [number, number])
+        const patch: Partial<GraphicEvent> = {
+            crop: clampHtmlCrop([event.crop[0], event.crop[1], value.size[0], value.size[1]], viewport),
+        }
+        if (value.position) patch.position = value.position
+        update(index, patch)
+        return
+    }
+    update(index, value)
 }
 
 function add() {
@@ -243,10 +319,11 @@ function source(path: string) {
                 >
                 <label v-if="event.action === 'take'" class="fieldset sm:col-span-2">
                     <span>{{ t('graphicsEditor.source') }}</span>
-                    <span class="join w-full"
-                        ><input
+                    <span class="join w-full">
+                        <input
                             :value="event.source"
                             type="text"
+                            :placeholder="t('graphicsEditor.sourcePlaceholder')"
                             class="input input-sm join-item min-w-0 w-full"
                             @input="update(index, { source: text($event) })" /><button
                             type="button"
@@ -271,17 +348,20 @@ function source(path: string) {
                     <p class="text-xs">{{ t('graphicsPage.qualityHelp') }}</p>
                 </div>
                 <GraphicPositionEditor
-                    v-if="event.action === 'take' && event.source && canvas[0] > 0 && canvas[1] > 0"
+                    v-if="
+                        event.action === 'take' && event.source && canvas[0] > 0 && canvas[1] > 0 && !hidePositionEditor
+                    "
                     :channel="channel"
                     :source="event.source"
                     :canvas="canvas"
                     :position="event.position ?? [0, 0]"
                     :size="event.size ?? undefined"
+                    :crop="event.crop ?? undefined"
                     :source-size="
                         mediaInfo?.width && mediaInfo?.height ? [mediaInfo.width, mediaInfo.height] : undefined
                     "
                     :opacity="event.opacity ?? undefined"
-                    @layout="update(index, $event)"
+                    @layout="layout(index, $event)"
                 />
                 <template v-if="event.action === 'take' || event.action === 'update'">
                     <div class="fieldset sm:col-span-2">
@@ -373,6 +453,70 @@ function source(path: string) {
                                     @input="pair(index, 'size', 1, number($event))"
                             /></label>
                         </div>
+                    </div>
+                    <div class="fieldset sm:col-span-2">
+                        <label class="flex items-center gap-2"
+                            ><input
+                                type="checkbox"
+                                class="checkbox checkbox-sm"
+                                :checked="event.crop != null"
+                                @change="toggleCrop(index, checked($event))"
+                            />{{ t('graphicsEditor.crop') }}</label
+                        >
+                        <div v-if="event.crop" class="grid grid-cols-2 gap-2">
+                            <label class="fieldset"
+                                ><span>X (px)</span
+                                ><input
+                                    :value="event.crop[0]"
+                                    type="number"
+                                    min="0"
+                                    step="1"
+                                    class="input input-sm w-full"
+                                    @input="crop(index, 0, number($event))"
+                            /></label>
+                            <label class="fieldset"
+                                ><span>Y (px)</span
+                                ><input
+                                    :value="event.crop[1]"
+                                    type="number"
+                                    min="0"
+                                    step="1"
+                                    class="input input-sm w-full"
+                                    @input="crop(index, 1, number($event))"
+                            /></label>
+                            <label class="fieldset"
+                                ><span>{{ t('graphicsEditor.width') }}</span
+                                ><input
+                                    :value="event.crop[2]"
+                                    type="number"
+                                    min="2"
+                                    max="8192"
+                                    step="2"
+                                    class="input input-sm w-full"
+                                    @input="crop(index, 2, number($event))"
+                            /></label>
+                            <label class="fieldset"
+                                ><span>{{ t('graphicsEditor.height') }}</span
+                                ><input
+                                    :value="event.crop[3]"
+                                    type="number"
+                                    min="2"
+                                    max="8192"
+                                    step="2"
+                                    class="input input-sm w-full"
+                                    @input="crop(index, 3, number($event))"
+                            /></label>
+                        </div>
+                        <GraphicCropEditor
+                            v-if="event.crop && event.source && cropSourceSize(event)"
+                            class="mt-2"
+                            :channel="channel"
+                            :source="event.source"
+                            :source-size="cropSourceSize(event)!"
+                            :is-html="isHtml(event.source)"
+                            :model-value="event.crop ?? undefined"
+                            @update:model-value="update(index, { crop: $event })"
+                        />
                     </div>
                     <div v-for="field in transitions" :key="field" class="fieldset">
                         <label v-if="field === 'duration'" class="flex items-center gap-2"

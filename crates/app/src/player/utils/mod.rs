@@ -194,8 +194,17 @@ pub async fn get_data_map(manager: &ChannelManager) -> Map<String, Value> {
 
     let mut data_map = Map::new();
     let current_time = time_in_seconds(&channel.timezone);
-    let shift = channel.time_shift;
-    let begin = media.begin.unwrap_or(0.0) - shift;
+
+    // The rundown cursor is persisted in absolute UTC epoch seconds and
+    // `media.begin` is already seconds-of-day, so the playlist time shift must
+    // not change the elapsed time; the stale value would be reported as a huge
+    // shift and would make the countdown and progress unusable.
+    let effective_shift = if config.mode == ProcessMode::Rundown {
+        0.0
+    } else {
+        channel.time_shift
+    };
+    let begin = media.begin.unwrap_or(0.0) - effective_shift;
     let mut played_time = current_time - begin;
 
     // A clip that crosses midnight produces a negative elapsed time in
@@ -250,7 +259,7 @@ pub async fn get_data_map(manager: &ChannelManager) -> Map<String, Value> {
     data_map.insert("mode".to_string(), json!(config.mode));
     data_map.insert(
         "shift".to_string(),
-        json!((shift * 1000.0).round() / 1000.0),
+        json!((effective_shift * 1000.0).round() / 1000.0),
     );
     data_map.insert(
         "elapsed".to_string(),
@@ -850,11 +859,12 @@ mod tests {
     use chrono_tz::Tz;
     use serde_json::json;
 
-    use crate::utils::time_machine::with_mock_time;
+    use crate::utils::{config::ProcessMode, time_machine::with_mock_time};
 
     use super::{
         DEFAULT_IMAGE_DURATION, DEFAULT_LIVE_SOURCE_DURATION, Media, PlayoutConfig, custom_format,
-        get_date, get_delta, is_remote, normalize_live_source_timing, probe_media,
+        get_data_map, get_date, get_delta, is_close, is_remote, normalize_live_source_timing,
+        probe_media,
     };
 
     #[tokio::test]
@@ -921,6 +931,83 @@ mod tests {
             let (delta, _) = get_delta(&config, &86401.0);
 
             assert!((delta - 2.0).abs() < 0.1, "delta is {delta}");
+        });
+    }
+
+    #[test]
+    fn rundown_status_ignores_the_playlist_time_shift() {
+        with_mock_time("2022-05-09T10:00:00+02:00", || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            runtime.block_on(async {
+                let (manager, pool) = crate::test_support::channel_manager().await;
+                let mut config = manager.config.read().await.clone();
+                config.processing.mode = ProcessMode::Rundown;
+                manager.update_config(config).await.unwrap();
+
+                {
+                    let mut channel = manager.channel.lock().await;
+                    channel.time_shift = 42.0;
+                    channel.timezone = Some(Tz::Europe__Berlin);
+                }
+
+                let media = Media {
+                    begin: Some(5000.0),
+                    ..Default::default()
+                };
+                *manager.current_media.lock().await = Some(media);
+
+                let status = get_data_map(&manager).await;
+                let elapsed = status["elapsed"].as_f64().unwrap();
+
+                assert_eq!(status["shift"], 0.0);
+                assert!(
+                    is_close(elapsed, 31_000.0, 2.0),
+                    "elapsed is {elapsed}, expected about 31000.0"
+                );
+
+                pool.close().await;
+            });
+        });
+    }
+
+    #[test]
+    fn playlist_status_applies_the_playlist_time_shift() {
+        with_mock_time("2022-05-09T10:00:00+02:00", || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            runtime.block_on(async {
+                let (manager, pool) = crate::test_support::channel_manager().await;
+
+                {
+                    let mut channel = manager.channel.lock().await;
+                    channel.time_shift = 42.0;
+                    channel.timezone = Some(Tz::Europe__Berlin);
+                }
+
+                let media = Media {
+                    begin: Some(5000.0),
+                    ..Default::default()
+                };
+                *manager.current_media.lock().await = Some(media);
+
+                let status = get_data_map(&manager).await;
+                let elapsed = status["elapsed"].as_f64().unwrap();
+
+                assert_eq!(status["shift"], 42.0);
+                assert!(
+                    is_close(elapsed, 31_042.0, 2.0),
+                    "elapsed is {elapsed}, expected about 31042.0"
+                );
+
+                pool.close().await;
+            });
         });
     }
 

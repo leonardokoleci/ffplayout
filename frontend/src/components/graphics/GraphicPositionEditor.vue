@@ -17,6 +17,7 @@ const props = defineProps<{
     canvas: [number, number]
     position: [number, number]
     size?: [number, number]
+    crop?: [number, number, number, number]
     sourceSize?: [number, number]
     opacity?: number
 }>()
@@ -39,8 +40,24 @@ const dragging = ref<{
     mode: 'move' | 'resize' | 'resize-start'
 }>()
 const isVideo = computed(() => !/\.(png|gif|jpe?g|webp|bmp|tiff?|avif|ico)$/i.test(props.source))
-const dimensions = computed(() => props.size ?? props.sourceSize)
-const aspect = computed(() => props.sourceSize ?? dimensions.value)
+const isHtml = computed(() => /^https?:\/\//i.test(props.source.trim()) || /\.html?$/i.test(props.source.trim()))
+const dimensions = computed(() => {
+    if (isHtml.value) {
+        // The placed region is the cropped viewport area; `size` is the page viewport.
+        if (props.crop) return [props.crop[2], props.crop[3]] as [number, number]
+        return props.size ?? ([1280, 720] as [number, number])
+    }
+    if (props.size) return props.size
+    if (props.crop) return [props.crop[2], props.crop[3]] as [number, number]
+
+    return props.sourceSize
+})
+/** The cropped region defines the content aspect; without a crop it is the source aspect. */
+const aspect = computed<[number, number] | undefined>(() => {
+    if (props.crop) return [props.crop[2], props.crop[3]]
+
+    return props.sourceSize ?? dimensions.value
+})
 const canResize = computed(() => positiveSize(dimensions.value) && positiveSize(aspect.value))
 const canFit = computed(() => !!props.source && positiveSize(aspect.value))
 const style = computed(() => ({
@@ -49,11 +66,48 @@ const style = computed(() => ({
     width: `${((dimensions.value?.[0] ?? 100) / props.canvas[0]) * 100}%`,
     height: `${((dimensions.value?.[1] ?? 100) / props.canvas[1]) * 100}%`,
 }))
+/** With a crop the media element shows the source region that the surface displays. */
+const contentStyle = computed(() => {
+    const source = props.sourceSize
+    const crop = props.crop
+    if (!crop || !positiveSize(source)) return undefined
+
+    return {
+        left: `${(-crop[0] / crop[2]) * 100}%`,
+        top: `${(-crop[1] / crop[3]) * 100}%`,
+        width: `${(source[0] / crop[2]) * 100}%`,
+        height: `${(source[1] / crop[3]) * 100}%`,
+    }
+})
+/** A cropped HTML iframe renders the full viewport scaled, shifted to the crop region. */
+const iframeStyle = computed(() => {
+    if (!isHtml.value) return undefined
+    if (!props.crop) {
+        return {
+            width: `${dimensions.value?.[0]}px`,
+            height: `${dimensions.value?.[1]}px`,
+            transform: `scale(${previewScale.value})`,
+            transformOrigin: '0 0',
+        }
+    }
+    const viewport = props.size ?? ([1280, 720] as [number, number])
+
+    return {
+        width: `${viewport[0]}px`,
+        height: `${viewport[1]}px`,
+        left: `${-props.crop[0] * previewScale.value}px`,
+        top: `${-props.crop[1] * previewScale.value}px`,
+        transform: `scale(${previewScale.value})`,
+        transformOrigin: '0 0',
+    }
+})
 const selection = computed(
     () =>
         dimensions.value &&
         graphicSelectionRect(props.position, dimensions.value, props.canvas, [previewWidth.value, previewHeight.value]),
 )
+/** Uniform program-canvas scale; the live HTML iframe renders at its viewport size, scaled down. */
+const previewScale = computed(() => previewWidth.value / props.canvas[0])
 const selectionStyle = computed(() =>
     selection.value?.compact
         ? {
@@ -90,7 +144,10 @@ watch(
         failed.value = false
         if (!props.source) return
         try {
-            const preview = await createFilePreviewUrl(props.channel, props.source)
+            const preview =
+                isHtml.value && /^https?:\/\//i.test(props.source.trim())
+                    ? props.source.trim()
+                    : await createFilePreviewUrl(props.channel, props.source)
             if (!cancelled) url.value = preview
         } catch {
             if (!cancelled) failed.value = true
@@ -124,7 +181,7 @@ function move(event: PointerEvent) {
     const delta: [number, number] = [event.clientX - drag.x, event.clientY - drag.y]
     const preview: [number, number] = [bounds.width, bounds.height]
     if (drag.mode !== 'move') {
-        resize(drag.origin, drag.size, delta, preview, drag.aspect, drag.mode === 'resize-start')
+        resize(drag.origin, drag.size, delta, preview, drag.aspect, drag.mode === 'resize-start', event.shiftKey)
     } else {
         const snapped = graphicSnapPosition(
             graphicDragPosition(drag.origin, delta, props.canvas, preview),
@@ -144,8 +201,9 @@ function resize(
     preview: [number, number],
     source: [number, number],
     fromStart: boolean,
+    lock = false,
 ) {
-    const result = graphicResizeFromCorner(position, size, delta, props.canvas, preview, source, fromStart)
+    const result = graphicResizeFromCorner(position, size, delta, props.canvas, preview, source, fromStart, lock)
     emit('layout', result)
 }
 
@@ -166,15 +224,27 @@ function key(event: KeyboardEvent, mode: 'move' | 'resize' | 'resize-start' = 'm
     event.preventDefault()
     const step = event.shiftKey ? 10 : 2
     if (mode !== 'move' && canResize.value) {
-        const width = (direction[0] || direction[1]) * step
-        resize(
-            [...props.position],
-            dimensions.value!,
-            [width, (width * aspect.value![1]) / aspect.value![0]],
-            props.canvas,
-            aspect.value!,
-            mode === 'resize-start',
-        )
+        if (event.shiftKey) {
+            const width = (direction[0] || direction[1]) * step
+            resize(
+                [...props.position],
+                dimensions.value!,
+                [width, (width * aspect.value![1]) / aspect.value![0]],
+                props.canvas,
+                aspect.value!,
+                mode === 'resize-start',
+                true,
+            )
+        } else {
+            resize(
+                [...props.position],
+                dimensions.value!,
+                [direction[0] * step, direction[1] * step],
+                props.canvas,
+                aspect.value!,
+                mode === 'resize-start',
+            )
+        }
     } else if (mode === 'move') {
         emit('layout', { position: [props.position[0] + direction[0] * step, props.position[1] + direction[1] * step] })
     }
@@ -213,25 +283,36 @@ function fit() {
             @pointercancel="endDrag"
             @lostpointercapture="endDrag"
         >
-            <div v-if="source && dimensions" class="absolute pointer-events-none" :style="style">
+            <div v-if="source && dimensions" class="absolute pointer-events-none overflow-hidden" :style="style">
+                <iframe
+                    v-if="isHtml && url && !failed && previewScale > 0"
+                    :src="url"
+                    :title="t('graphicsCanvas.title')"
+                    scrolling="no"
+                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                    class="absolute top-0 left-0 border-0 bg-transparent"
+                    :style="[iframeStyle, { opacity: opacity ?? 1 }]"
+                />
                 <video
-                    v-if="url && isVideo && !failed"
+                    v-else-if="url && isVideo && !isHtml && !failed"
                     :src="url"
                     autoplay
                     muted
                     loop
                     playsinline
-                    class="w-full h-full pointer-events-none"
-                    :style="{ opacity: opacity ?? 1 }"
+                    class="pointer-events-none"
+                    :class="contentStyle ? 'absolute' : 'w-full h-full'"
+                    :style="[contentStyle, { opacity: opacity ?? 1 }]"
                     @error="failed = true"
                 />
                 <img
-                    v-else-if="url && !failed"
+                    v-else-if="url && !isVideo && !failed"
                     :src="url"
                     alt=""
                     draggable="false"
-                    class="w-full h-full pointer-events-none"
-                    :style="{ opacity: opacity ?? 1 }"
+                    class="pointer-events-none"
+                    :class="contentStyle ? 'absolute' : 'w-full h-full'"
+                    :style="[contentStyle, { opacity: opacity ?? 1 }]"
                     @error="failed = true"
                 />
                 <span v-else class="text-xs">{{ t('graphicsCanvas.placeholder') }}</span>
@@ -275,6 +356,7 @@ function fit() {
         </div>
         <p class="text-xs text-base-content/70 mt-1">{{ t('graphicsCanvas.help') }}</p>
         <p v-if="selection?.compact" class="text-xs text-base-content/70">{{ t('graphicsCanvas.compact') }}</p>
-        <p v-if="failed" class="text-xs text-warning">{{ t('graphicsCanvas.unavailable') }}</p>
+        <p v-if="isHtml" class="text-xs text-base-content/70">{{ t('graphicsCanvas.html') }}</p>
+        <p v-else-if="failed" class="text-xs text-warning">{{ t('graphicsCanvas.unavailable') }}</p>
     </div>
 </template>

@@ -14,19 +14,26 @@ export function graphicDragPosition(
     }) as [number, number]
 }
 
-/** Project a corner drag onto the source aspect ratio in program pixels. */
+/** Project a corner drag onto program pixels; free-stretch by default or lock onto the source aspect ratio. */
 export function graphicResizeSize(
     origin: readonly [number, number],
     delta: readonly [number, number],
     canvas: readonly [number, number],
     preview: readonly [number, number],
     source: readonly [number, number] = origin,
+    lock = false,
 ): [number, number] {
     if (
         ![...origin, ...canvas, ...preview, ...source].every((value) => Number.isFinite(value) && value > 0) ||
         !delta.every(Number.isFinite)
     )
         return [...origin]
+    if (!lock) {
+        return [0, 1].map((axis) => {
+            const value = origin[axis] + (delta[axis] * canvas[axis]) / preview[axis]
+            return Math.max(2, Math.min(8192, Math.round(value / 2) * 2))
+        }) as [number, number]
+    }
     const width = origin[0] + (delta[0] * canvas[0]) / preview[0]
     const height = origin[1] + (delta[1] * canvas[1]) / preview[1]
     const projected = (width * source[0] + height * source[1]) / (source[0] ** 2 + source[1] ** 2)
@@ -46,9 +53,10 @@ export function graphicResizeFromCorner(
     preview: readonly [number, number],
     source: readonly [number, number],
     fromStart = false,
+    lock = false,
 ): { position: [number, number]; size: [number, number] } {
     const direction: [number, number] = fromStart ? [-delta[0], -delta[1]] : [...delta]
-    const size = graphicResizeSize(origin, direction, canvas, preview, source)
+    const size = graphicResizeSize(origin, direction, canvas, preview, source, lock)
     return {
         position: fromStart ? [position[0] + origin[0] - size[0], position[1] + origin[1] - size[1]] : [...position],
         size,

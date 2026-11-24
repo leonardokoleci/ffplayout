@@ -134,7 +134,11 @@ function handleDragStart(event: DragEvent, item: any) {
                             </div>
                             <button
                                 class="opacity-30 hover:opacity-100 cursor-pointer"
-                                :title="mediaStore.isPreferred(folderPath(folder.name)) ? t('media.unpinFolder') : t('media.pinFolder')"
+                                :title="
+                                    mediaStore.isPreferred(folderPath(folder.name))
+                                        ? t('media.unpinFolder')
+                                        : t('media.pinFolder')
+                                "
                                 @click.stop="togglePin(folder.name)"
                             >
                                 <i

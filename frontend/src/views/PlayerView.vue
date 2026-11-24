@@ -323,11 +323,7 @@ function processSource(process: boolean) {
     if (process && (!graphicsValid.value || !trimValid.value || (splitCount.value > 0 && hasGraphics.value))) {
         indexStore.msgAlert(
             'error',
-            t(
-                !graphicsValid.value || !trimValid.value
-                    ? 'graphicsEditor.fixErrors'
-                    : 'graphicsEditor.splitHelp',
-            ),
+            t(!graphicsValid.value || !trimValid.value ? 'graphicsEditor.fixErrors' : 'graphicsEditor.splitHelp'),
             4,
         )
         return
@@ -462,11 +458,7 @@ async function importToRundown(file: File) {
         await rundownStore.fetchQueue()
         indexStore.msgAlert('success', t('player.rundownUpdated'), 2)
     } catch (error) {
-        indexStore.msgAlert(
-            'error',
-            error instanceof Error ? error.message : String(error),
-            4,
-        )
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
         await rundownStore.fetchQueue()
     } finally {
         rundownStore.isLoading = false
@@ -717,7 +709,11 @@ async function deletePlaylist(del: boolean) {
             >
                 <i class="bi-file-earmark-plus" />
             </button>
-            <button class="btn btn-sm btn-primary join-item" :title="t('player.reset')" @click="rundownStore.fetchQueue()">
+            <button
+                class="btn btn-sm btn-primary join-item"
+                :title="t('player.reset')"
+                @click="rundownStore.fetchQueue()"
+            >
                 <i class="bi-arrow-counterclockwise" />
             </button>
         </div>
@@ -854,7 +850,12 @@ async function deletePlaylist(del: boolean) {
                             </fieldset>
                             <fieldset class="fieldset">
                                 <legend class="fieldset-legend">{{ t('player.title') }}</legend>
-                                <input v-model="newSource.title" type="text" name="source" class="input input-sm w-full" />
+                                <input
+                                    v-model="newSource.title"
+                                    type="text"
+                                    name="source"
+                                    class="input input-sm w-full"
+                                />
                             </fieldset>
                             <fieldset class="fieldset">
                                 <legend class="fieldset-legend">{{ t('player.audio') }}</legend>
@@ -880,15 +881,15 @@ async function deletePlaylist(del: boolean) {
                         </div>
                         <div class="space-y-2">
                             <div class="grid grid-cols-3 gap-2">
-                        <fieldset class="fieldset">
-                            <legend class="fieldset-legend">{{ t('player.duration') }}</legend>
-                            <!-- In rundown mode the duration comes from the probed
+                                <fieldset class="fieldset">
+                                    <legend class="fieldset-legend">{{ t('player.duration') }}</legend>
+                                    <!-- In rundown mode the duration comes from the probed
                                  media; it is shown read-only to avoid drift. -->
-                            <TimePicker
-                                v-model="newSource.duration"
-                                :disabled="configStore.playout.processing.mode === 'rundown'"
-                            />
-                        </fieldset>
+                                    <TimePicker
+                                        v-model="newSource.duration"
+                                        :disabled="configStore.playout.processing.mode === 'rundown'"
+                                    />
+                                </fieldset>
                                 <fieldset class="fieldset">
                                     <legend class="fieldset-legend">{{ t('player.in') }}</legend>
                                     <TimePicker v-model="newSource.in" />
@@ -931,7 +932,11 @@ async function deletePlaylist(del: boolean) {
                     </div>
 
                     <!-- ── Graphics editor (playlist mode only) ── -->
-                    <fieldset v-if="configStore.playout.processing.mode !== 'rundown'" :disabled="splitCount > 0" class="min-w-0">
+                    <fieldset
+                        v-if="configStore.playout.processing.mode !== 'rundown'"
+                        :disabled="splitCount > 0"
+                        class="min-w-0"
+                    >
                         <p v-if="splitCount > 0" class="text-sm text-base-content/70">
                             {{ t('graphicsEditor.splitHelp') }}
                         </p>

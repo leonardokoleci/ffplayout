@@ -8,6 +8,13 @@ authors.workspace = true
 repository.workspace = true
 edition.workspace = true
 
+[package.metadata.cef.bundle]
+helper_name = "ffplayout_cef_helper"
+
+[[bin]]
+name = "ffplayout_cef_helper"
+path = "src/bin/cef_helper.rs"
+
 [lints]
 workspace = true
 

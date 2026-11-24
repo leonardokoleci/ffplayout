@@ -98,7 +98,10 @@ async function onDropQuick(event: DragEvent, path: string) {
             {{ t('media.drives') }}
         </div>
 
-        <ul class="list-none px-1 border-b border-base-content/20" :class="[compact ? 'pb-0.5' : 'pb-1', compact ? 'shrink-0' : '']">
+        <ul
+            class="list-none px-1 border-b border-base-content/20"
+            :class="[compact ? 'pb-0.5' : 'pb-1', compact ? 'shrink-0' : '']"
+        >
             <li
                 v-for="drive in mediaStore.drives"
                 :key="drive"
@@ -124,12 +127,7 @@ async function onDropQuick(event: DragEvent, path: string) {
             :class="compact ? 'py-0.5' : 'py-1'"
             @submit.prevent="pinManualPath"
         >
-            <input
-                v-model="manualPath"
-                type="text"
-                class="input input-xs w-full"
-                :placeholder="t('media.addFolder')"
-            />
+            <input v-model="manualPath" type="text" class="input input-xs w-full" :placeholder="t('media.addFolder')" />
             <button type="submit" class="btn btn-xs btn-ghost px-1" :title="t('media.addFolder')">
                 <i class="bi-plus-lg" />
             </button>
@@ -152,10 +150,7 @@ async function onDropQuick(event: DragEvent, path: string) {
                 @dragleave="onDragLeaveQuick(path)"
             >
                 <i class="bi-star-fill text-warning shrink-0" />
-                <span
-                    class="truncate flex-1"
-                    :class="{ 'font-bold': mediaStore.currentPath === path }"
-                >
+                <span class="truncate flex-1" :class="{ 'font-bold': mediaStore.currentPath === path }">
                     {{ folderName(path) }}
                 </span>
                 <button

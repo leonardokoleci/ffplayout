@@ -31,6 +31,29 @@ pub(super) fn associate(frame: &mut frame::Video) {
     }
 }
 
+/// Extract a source-relative rectangle from a packed RGBA64 frame. Offsets may
+/// be odd because the conversion already produced full-resolution color pixels.
+pub(super) fn crop_rgba64(
+    frame: &frame::Video,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<frame::Video> {
+    let mut cropped = frame::Video::new(Pixel::RGBA64LE, width, height);
+    let source_stride = frame.stride(0);
+    let target_stride = cropped.stride(0);
+    let row_bytes = width as usize * 8;
+
+    for row in 0..height as usize {
+        let source = (y as usize + row) * source_stride + x as usize * 8;
+        cropped.data_mut(0)[row * target_stride..row * target_stride + row_bytes]
+            .copy_from_slice(&frame.data(0)[source..source + row_bytes]);
+    }
+
+    Ok(cropped)
+}
+
 pub(super) fn attach_alpha(alpha: &frame::Video, rgb: &mut frame::Video) {
     let stride = rgb.stride(0);
     let mask_stride = alpha.stride(0);

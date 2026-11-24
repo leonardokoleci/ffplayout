@@ -19,6 +19,7 @@ pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
         layer,
         source,
         size,
+        crop,
         opacity,
         fade_in,
         hold,
@@ -32,11 +33,17 @@ pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
         anyhow::bail!("A saved graphic must contain a Take definition");
     };
     ensure!(layer <= 9_007_199_254_740_991, "Invalid layer ID");
-    ensure!(
-        !source.trim().is_empty() && !source.contains("://"),
-        "A local graphic source is required"
-    );
-    norm_abs_path(root, &source).map_err(|error| anyhow!(error.to_string()))?;
+    let lowered = source.to_ascii_lowercase();
+    if source.contains("://") {
+        // A remote source is always rendered as a live HTML page.
+        ensure!(
+            lowered.starts_with("http://") || lowered.starts_with("https://"),
+            "Remote graphic sources must use http or https"
+        );
+    } else {
+        ensure!(!source.trim().is_empty(), "A graphic source is required");
+        norm_abs_path(root, &source).map_err(|error| anyhow!(error.to_string()))?;
+    }
     ensure!(
         opacity.is_finite() && (0.0..=1.0).contains(&opacity),
         "Invalid opacity"
@@ -53,6 +60,15 @@ pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
                 && width.is_multiple_of(2)
                 && height.is_multiple_of(2),
             "Graphic size must be even and within 2..8192"
+        );
+    }
+    if let Some((_, _, width, height)) = crop {
+        ensure!(
+            (2..=8192).contains(&width)
+                && (2..=8192).contains(&height)
+                && width.is_multiple_of(2)
+                && height.is_multiple_of(2),
+            "Graphic crop must be even and within 2..8192"
         );
     }
 

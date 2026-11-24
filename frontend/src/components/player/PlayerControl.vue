@@ -368,6 +368,16 @@ const display = computed(() =>
     ),
 )
 
+// Rundown playback is not tied to a playlist date: its queue lives in the
+// rundown store, so the total is summed from there.
+const totalSec = computed(() => {
+    if (configStore.playoutSaved.processing.mode === 'rundown') {
+        return rundownStore.items.reduce((total, item) => total + Math.max(0, item.out - item.in), 0)
+    }
+
+    return playlistStore.playlist.reduce((total, { in: seek, out }) => total + (out - seek), 0)
+})
+
 function audioMeterValue() {
     const peak = (useMoqPreview.value ? moqAudioLevel.value : playlistStore.audioLevel)?.peak_db ?? -100
 
@@ -595,14 +605,7 @@ function runControl(button: PlayerControlButton) {
                             </div>
                             <div class="flex-1 content-center leading-5 text-sm md:text-base">
                                 <strong> {{ t('player.total') }}: </strong>
-                                {{
-                                    secToHMS(
-                                        playlistStore.playlist.reduce(
-                                            (total, { in: seek, out }) => total + (out - seek),
-                                            0,
-                                        ),
-                                    )
-                                }}
+                                {{ secToHMS(totalSec) }}
                             </div>
                             <div class="flex-1 content-center">
                                 <progress

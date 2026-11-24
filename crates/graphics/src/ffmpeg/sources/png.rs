@@ -20,7 +20,9 @@ use crate::{
 };
 
 use crate::ffmpeg::{
-    compositor::scene::CpuScene, sources::preparation::SourcePreparation, text::rgba_to_yuva420p,
+    compositor::scene::CpuScene,
+    sources::preparation::{Crop, SourcePreparation},
+    text::rgba_to_yuva420p,
 };
 
 impl CpuScene {
@@ -32,7 +34,7 @@ impl CpuScene {
         path: &Path,
         size: Option<(u32, u32)>,
     ) -> Result<Arc<Resource>> {
-        self.prepare_png_with_quality(key, path, size, true)
+        self.prepare_png_with_quality(key, path, size, None, true)
     }
 
     pub fn prepare_png_with_quality(
@@ -40,6 +42,7 @@ impl CpuScene {
         key: ResourceKey,
         path: &Path,
         size: Option<(u32, u32)>,
+        crop: Option<Crop>,
         high_quality: bool,
     ) -> Result<Arc<Resource>> {
         if let Some((width, height)) = size {
@@ -55,6 +58,21 @@ impl CpuScene {
             ensure!(
                 u64::from(width) * u64::from(height) * 3 <= 64 * 1024 * 1024,
                 "prepared PNG exceeds 64 MiB"
+            );
+        }
+        if let Some((x, y, width, height)) = crop {
+            ensure!(
+                width >= 2
+                    && height >= 2
+                    && width <= 8192
+                    && height <= 8192
+                    && width.is_multiple_of(2)
+                    && height.is_multiple_of(2),
+                "PNG crop size must be even and within 2..8192 pixels"
+            );
+            ensure!(
+                x < u32::MAX / 2 && y < u32::MAX / 2,
+                "PNG crop offset is invalid"
             );
         }
         const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -113,11 +131,19 @@ impl CpuScene {
             }
         }
         drop(rgba);
-        let bitmap = StraightRgbaBitmap {
+        let mut bitmap = StraightRgbaBitmap {
             width,
             height,
             pixels,
         };
+        if let Some((x, y, crop_width, crop_height)) = crop {
+            ensure!(
+                u64::from(x) + u64::from(crop_width) <= u64::from(bitmap.width)
+                    && u64::from(y) + u64::from(crop_height) <= u64::from(bitmap.height),
+                "PNG crop exceeds the source dimensions"
+            );
+            bitmap = bitmap.crop(x, y, crop_width, crop_height);
+        }
         let prepared = if let Some(size) = size
             && size != (bitmap.width, bitmap.height)
         {
@@ -163,15 +189,21 @@ mod tests {
 
     impl TestPng {
         fn new(width: u32, height: u32) -> Self {
+            Self::from_image(RgbaImage::from_pixel(
+                width,
+                height,
+                Rgba([255, 255, 255, 180]),
+            ))
+        }
+
+        fn from_image(image: RgbaImage) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "ffplayout-graphic-png-{}-{}.png",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 180]))
-                .save(&path)
-                .unwrap();
+            image.save(&path).unwrap();
 
             Self(path)
         }
@@ -232,6 +264,39 @@ mod tests {
                 let expected = if x < 3 && y < 3 { 171 } else { 16 };
                 assert_eq!(target.data(0)[y * target.stride(0) + x], expected);
             }
+        }
+    }
+
+    #[test]
+    fn png_crop_extracts_the_requested_region_and_rejects_invalid_rectangles() {
+        let mut image = RgbaImage::new(8, 8);
+        for (x, _, pixel) in image.enumerate_pixels_mut() {
+            *pixel = if x < 4 {
+                Rgba([255, 255, 255, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            };
+        }
+        let file = TestPng::from_image(image);
+        let key = ResourceKey { id: 1, revision: 1 };
+        let mut renderer = CpuScene::new(1, 1024 * 1024);
+        let prepared = renderer
+            .prepare_png_with_quality(key, &file.0, None, Some((0, 0, 4, 8)), true)
+            .unwrap();
+        assert_eq!(
+            (prepared.descriptor.width, prepared.descriptor.height),
+            (4, 8)
+        );
+        let surface = renderer.surfaces.get(&prepared).unwrap();
+        let poster = surface.poster().unwrap();
+        assert_eq!(poster.frame.data(3)[0], 255);
+
+        for crop in [(4, 0, 8, 8), (0, 0, 4, 16), (0, 0, 3, 8)] {
+            assert!(
+                CpuScene::new(1, 1024 * 1024)
+                    .prepare_png_with_quality(key, &file.0, None, Some(crop), true)
+                    .is_err()
+            );
         }
     }
 

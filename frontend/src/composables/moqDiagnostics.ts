@@ -61,7 +61,8 @@ export function moqDiagnostics(player: MoqWatch) {
         const video = player.renderer.out.timestamp.peek()
         const audio = player.muted ? undefined : player.audio.out.timestamp.peek()
         const clock = player.sync.now()
-        const finite = (value: number | undefined) => (value !== undefined && Number.isFinite(value) ? Math.round(value) : null)
+        const finite = (value: number | undefined) =>
+            value !== undefined && Number.isFinite(value) ? Math.round(value) : null
         const sample = {
             elapsed_s: Math.round((now - started) / 1000),
             playing,

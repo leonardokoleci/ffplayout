@@ -34,7 +34,11 @@ const streamUrl = computed(() =>
         : `/data/event/${channel.value}?endpoint=playout&audio_meter=true&uuid=${authStore.uuid}`,
 )
 
-const { data, status: sseStatus, close } = useEventSource(streamUrl, [], {
+const {
+    data,
+    status: sseStatus,
+    close,
+} = useEventSource(streamUrl, [], {
     autoReconnect: { retries: -1, delay: 1000 },
 })
 

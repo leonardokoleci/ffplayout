@@ -24,12 +24,14 @@ mod streaming;
 
 use super::decoder::LogoDecoder;
 use super::html::HtmlSource;
+use super::preparation::Crop;
 use streaming::StreamSource;
 
 #[derive(Clone, Copy)]
 pub struct AnimationOptions {
     pub high_quality: bool,
     pub size: Option<(u32, u32)>,
+    pub crop: Option<Crop>,
     pub repeat: Repeat,
     pub completion: Completion,
 }
@@ -229,7 +231,7 @@ impl CpuScene {
             opacity: 1.0,
             position: "0:0".into(),
         };
-        let mut decoder = LogoDecoder::new(input, style.clone(), 2, 2)?;
+        let mut decoder = LogoDecoder::new(input, style.clone(), 2, 2, options.crop)?;
         decoder.set_high_quality(options.high_quality);
         let mut frames: Vec<(FrameTiming, Arc<OverlayFrame>)> = Vec::new();
         let mut bytes = 0_usize;
@@ -404,6 +406,7 @@ mod tests {
         AnimationOptions {
             high_quality: true,
             size: Some((16, 16)),
+            crop: None,
             repeat: Repeat::Forever,
             completion: Completion::Hide,
         }
@@ -509,6 +512,7 @@ mod tests {
                 },
                 32,
                 32,
+                None,
             )
             .unwrap();
             let expected_frame = loop {
@@ -926,6 +930,7 @@ mod tests {
             },
             2,
             2,
+            None,
         )
         .unwrap();
         let mut decoded = Vec::new();
@@ -1392,6 +1397,7 @@ mod tests {
             },
             2,
             2,
+            None,
         )
         .unwrap();
         let reference = loop {

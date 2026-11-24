@@ -52,7 +52,8 @@ fn avif_stills_merge_eight_and_ten_bit_alpha_including_static_logo_loading() {
 
     for name in ["logo-alpha.avif", "logo-alpha-10bit.avif"] {
         let path = fixture(name);
-        let mut decoder = LogoDecoder::new(format::input(&path).unwrap(), style(), 64, 64).unwrap();
+        let mut decoder =
+            LogoDecoder::new(format::input(&path).unwrap(), style(), 64, 64, None).unwrap();
         assert!(decoder.alpha.is_some());
         let source = decoder.next_frame().unwrap().unwrap();
         assert_alpha(&source.surface, [0, 128, 255]);
@@ -78,7 +79,8 @@ fn avif_animation_pairs_timed_tracks_instead_of_poster_items_and_rewinds() {
     }
 
     let path = fixture("animated-logo-alpha.avif");
-    let mut decoder = LogoDecoder::new(format::input(&path).unwrap(), style(), 64, 64).unwrap();
+    let mut decoder =
+        LogoDecoder::new(format::input(&path).unwrap(), style(), 64, 64, None).unwrap();
 
     for _ in 0..3 {
         for index in 0..3 {
@@ -130,6 +132,7 @@ fn avif_alpha_scaling_keeps_full_range_coverage() {
         },
         64,
         64,
+        None,
     )
     .unwrap();
     let source = decoder.next_frame().unwrap().unwrap();
@@ -164,6 +167,7 @@ fn avif_premultiplied_stills_and_animation_match_straight_composition() {
                 style.clone(),
                 size,
                 size,
+                None,
             )
             .unwrap();
             let mut associated = LogoDecoder::new(
@@ -171,6 +175,7 @@ fn avif_premultiplied_stills_and_animation_match_straight_composition() {
                 style,
                 size,
                 size,
+                None,
             )
             .unwrap();
             assert_eq!(

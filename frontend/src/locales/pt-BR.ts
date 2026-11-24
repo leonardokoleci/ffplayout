@@ -8,6 +8,10 @@ export default {
         animationCache: 'Cache de animação (MiB)',
         animationCacheHelp:
             'Limite por fonte, alocado conforme necessário. Padrão: 128 MiB; intervalo: 32–1024 MiB. O limite compartilhado do canal continua válido. Alterações valem para gráficos carregados novamente; use Colocar no ar/Iniciar para recarregar a camada. Não é preciso reiniciar o playout. O logotipo do programa é recarregado em segundo plano.',
+        browserExecutable: 'Navegador para gráficos HTML',
+        browserExecutablePlaceholder: 'Detecção automática',
+        browserExecutableHelp:
+            'Caminho opcional para Chrome, Chromium ou Edge para gráficos HTML da playlist. Deixe vazio para detecção automática; a variável de ambiente FFP_HTML_BROWSER também é respeitada.',
         unnamedLayer: 'Camada {id}',
         untilStop: 'Até parar ou até o fim da fonte',
         repeatHelp:
@@ -59,11 +63,12 @@ export default {
             'Gráficos pequenos têm uma área tracejada maior para arrastar. A alça de redimensionamento inferior direita continua disponível.',
         title: 'Prévia de posição',
         move: 'Mover o gráfico arrastando ou com as setas',
-        resize: 'Redimensionar proporcionalmente (setas: 2 px, Shift: 10 px)',
+        resize: 'Redimensionar livremente (Shift mantém a proporção da fonte; setas: 2 px, Shift: 10 px)',
         fit: 'Ajustar à área do programa',
         placeholder: 'Gráfico',
-        help: 'Prévia sem vídeo nem tempos de fade. Arraste ou use as setas (2 px; Shift: 10 px). O canto redimensiona mantendo a proporção da fonte. O tamanho é aplicado ao reiniciar o gráfico ou clipe. Ao arrastar perto do centro horizontal ou vertical, o gráfico se alinha; linhas-guia indicam o alinhamento.',
+        help: 'Prévia sem vídeo nem tempos de fade. Arraste ou use as setas (2 px; Shift: 10 px). O canto altera largura e altura independentemente; mantenha Shift ao redimensionar para preservar a proporção da fonte. O tamanho é aplicado ao reiniciar o gráfico ou clipe. Ao arrastar perto do centro horizontal ou vertical, o gráfico se alinha; linhas-guia indicam o alinhamento.',
         unavailable: 'O navegador não pode exibir este formato. O retângulo de posição continua editável.',
+        html: 'Página HTML ao vivo: a prévia roda no seu navegador e o stream renderiza no navegador headless. O retângulo tracejado é a área de visualização; defina o Tamanho explicitamente ou o padrão 1280 × 720 se aplica. Com recorte, a camada mostra essa região da página renderizada em seu tamanho nativo.',
     },
     graphicsEditor: {
         sourceResolution: 'Resolução da fonte',
@@ -79,11 +84,15 @@ export default {
         at: 'Tempo (s)',
         action: 'Ação',
         visible: 'Visível',
-        source: 'Arquivo gráfico',
+        source: 'Origem (arquivo ou URL)',
+        sourcePlaceholder: 'https://example.com/overlay.html ou graphics/lower-third.html',
         position: 'Posição',
         opacity: 'Opacidade (0–1)',
         z_index: 'Índice Z',
         size: 'Substituir o tamanho da fonte (caso contrário, usar o tamanho original)',
+        crop: 'Recortar a fonte (deslocamento X/Y e região em pixels da fonte)',
+        cropHelp:
+            'Arraste o retângulo para escolher a região visível; a alça do canto redimensiona. Os campos X/Y/Largura/Altura guardam os valores exatos.',
         width: 'Largura (px)',
         height: 'Altura (px)',
         fade_in: 'Entrada gradual (s)',
@@ -126,8 +135,9 @@ export default {
             layer: 'IDs de camada devem ser inteiros seguros não negativos.',
             position: 'Posições e índice Z devem ser inteiros de 32 bits com sinal.',
             opacity: 'A opacidade deve estar entre 0 e 1.',
-            source: 'Selecione um arquivo local; URLs remotas não são suportadas.',
+            source: 'Informe um arquivo local, uma página .html/.htm ou uma URL http(s) para um gráfico HTML ao vivo.',
             size: 'Largura e altura devem ser inteiros pares entre 2 e 8192.',
+            crop: 'Os deslocamentos do recorte devem ser inteiros não negativos; largura e altura devem ser inteiros pares entre 2 e 8192.',
             repeat: 'Escolha uma contagem inteira positiva ou Infinitamente.',
             repeatHold: 'Ciclos repetidos precisam de duração limitada e tempo visível positivo.',
             activeLayer:
@@ -145,8 +155,7 @@ export default {
         empty: 'Nenhum arquivo ou pasta correspondente.',
         select: 'Selecionar arquivo',
         selectDirectory: 'Selecionar pasta atual',
-        fallback:
-            'O caminho anterior está indisponível. Uma pasta disponível foi aberta.',
+        fallback: 'O caminho anterior está indisponível. Uma pasta disponível foi aberta.',
     },
     ok: 'OK',
     cancel: 'Cancelar',
@@ -277,12 +286,14 @@ export default {
         jumpOut: 'Ir para a saída',
         previewTrim: 'Prévia do corte',
         resetTrim: 'Clipe completo',
-        trimHelp: 'Navegue pela prévia e clique em Marcar entrada / Marcar saída para cortar visualmente, ou insira códigos de tempo exatos.',
+        trimHelp:
+            'Navegue pela prévia e clique em Marcar entrada / Marcar saída para cortar visualmente, ou insira códigos de tempo exatos.',
         timelineZoom: 'Zoom',
         zoomFit: 'Ajustar',
         pause: 'Pausar',
         editTimecode: 'Clique para editar o código de tempo',
-        trimLoadError: 'Não foi possível carregar a prévia. O arquivo pode estar ausente, ilegível ou não reproduzível no navegador.',
+        trimLoadError:
+            'Não foi possível carregar a prévia. O arquivo pode estar ausente, ilegível ou não reproduzível no navegador.',
     },
     media: {
         notExists: 'O armazenamento não existe!',

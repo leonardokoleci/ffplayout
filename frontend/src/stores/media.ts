@@ -116,10 +116,7 @@ export const useMedia = defineStore('media', {
             const configStore = useConfig()
             const id = configStore.channels[configStore.i]?.id
 
-            localStorage.setItem(
-                `ffplayout_preferred_folders_${id}`,
-                JSON.stringify(this.preferredFolders),
-            )
+            localStorage.setItem(`ffplayout_preferred_folders_${id}`, JSON.stringify(this.preferredFolders))
         },
 
         async togglePreferredFolder(path: string) {
@@ -134,9 +131,7 @@ export const useMedia = defineStore('media', {
                 this.preferredFolders.push(path)
             }
 
-            const request = wasPinned
-                ? { method: 'DELETE' as const }
-                : { method: 'POST' as const }
+            const request = wasPinned ? { method: 'DELETE' as const } : { method: 'POST' as const }
 
             await authFetch<void>(`/api/file/${id}/favorites`, {
                 ...request,
@@ -242,9 +237,7 @@ export const useMedia = defineStore('media', {
                 })
                 .catch((error) => {
                     const message =
-                        error instanceof AuthFetchError && error.message
-                            ? error.message
-                            : i18n.t('media.notExists')
+                        error instanceof AuthFetchError && error.message ? error.message : i18n.t('media.notExists')
 
                     indexStore.msgAlert('error', message, 3)
                 })

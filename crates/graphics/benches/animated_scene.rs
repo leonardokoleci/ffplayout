@@ -146,6 +146,7 @@ fn main() -> Result<()> {
             AnimationOptions {
                 high_quality: true,
                 size: Some((320, 180)),
+                crop: None,
                 repeat: Repeat::Forever,
                 completion: Completion::Hide,
             },

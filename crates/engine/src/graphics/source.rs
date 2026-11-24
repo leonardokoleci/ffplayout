@@ -464,7 +464,7 @@ fn prepare(
         cancelled.stop.load(Ordering::Relaxed)
     })
     .context("opening logo asset")?;
-    let mut decoder = LogoDecoder::new(input, style, width, height)?;
+    let mut decoder = LogoDecoder::new(input, style, width, height, None)?;
     decoder.set_high_quality(config.high_quality);
     let cache_bytes = config.cache_mib.clamp(32, 1024) as usize * 1024 * 1024;
     let mut frames = VecDeque::<PreparedFrame>::new();
@@ -693,6 +693,7 @@ mod tests {
             },
             64,
             64,
+            None,
         )
         .unwrap();
         let mut frames = Vec::new();

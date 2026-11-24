@@ -11,7 +11,11 @@ use crate::{
         controller::ChannelManager,
         utils::{get_delta, get_media_map},
     },
-    utils::{errors::ServiceError, text::text_config},
+    utils::{
+        config::{PlayoutConfig, ProcessMode},
+        errors::ServiceError,
+        text::text_config,
+    },
 };
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -135,6 +139,11 @@ pub async fn control_state(
         }
     };
     let config = manager.config.read().await.clone();
+
+    if config.processing.mode == ProcessMode::Rundown {
+        return control_rundown_state(conn, &config, command, navigation).await;
+    }
+
     let id = config.general.channel_id;
     let current_date = manager.current_date.lock().await.clone();
     let current_list = manager.current_list.lock().await.clone();
@@ -193,6 +202,82 @@ pub async fn control_state(
     Ok(data_map)
 }
 
+/// Rundown mode navigation: translate the transport commands into moves of the
+/// persisted queue cursor. A committed navigation interrupts the current clip;
+/// the takeover flag makes the iterator serve the new head from its beginning
+/// and anchor the cursor at the real start. A command that cannot move the
+/// cursor (no head, no previous or following item) releases the navigation
+/// without committing, so the queue is never drained by a stale skip.
+async fn control_rundown_state(
+    conn: &Pool<Sqlite>,
+    config: &PlayoutConfig,
+    command: &PlayerCtl,
+    navigation: ff_engine::PlaylistNavigation,
+) -> Result<Map<String, Value>, ServiceError> {
+    let id = config.general.channel_id;
+    let state = handles::select_rundown_state(conn, id).await;
+    let head_position = match state.head_item_id {
+        Some(head_id) => handles::select_rundown_item_position(conn, id, head_id).await?,
+        None => None,
+    };
+
+    let mut data_map = Map::new();
+
+    match command {
+        PlayerCtl::Back => {
+            if let Some(position) = head_position {
+                let previous = handles::select_rundown_items(conn, id, None)
+                    .await?
+                    .into_iter()
+                    .rev()
+                    .find(|item| item.position < position);
+
+                if let Some(item) = previous {
+                    handles::set_rundown_head(conn, id, Some(item.id), epoch_now(), false, true)
+                        .await?;
+                    data_map.insert("operation".to_string(), json!("move_to_last"));
+                }
+            }
+        }
+
+        PlayerCtl::Next => {
+            if let Some(position) = head_position {
+                let next = handles::select_rundown_items(conn, id, Some(position + 1))
+                    .await?
+                    .into_iter()
+                    .next();
+
+                if let Some(item) = next {
+                    handles::set_rundown_head(conn, id, Some(item.id), epoch_now(), false, true)
+                        .await?;
+                    data_map.insert("operation".to_string(), json!("move_to_next"));
+                }
+            }
+        }
+
+        PlayerCtl::Reset => {
+            if let Some(head_id) = state.head_item_id {
+                handles::set_rundown_head(conn, id, Some(head_id), epoch_now(), false, true)
+                    .await?;
+                data_map.insert("operation".to_string(), json!("reset_playout_state"));
+            }
+        }
+    }
+
+    if !data_map.is_empty() {
+        navigation.commit();
+    }
+
+    Ok(data_map)
+}
+
+fn epoch_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +330,235 @@ mod tests {
         *manager.current_date.lock().await = "2026-09-08".into();
         *manager.current_list.lock().await = vec![Media::default(); 3];
         manager
+    }
+
+    async fn rundown_manager() -> ChannelManager {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE channels (id INTEGER PRIMARY KEY, last_date TEXT, time_shift REAL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO channels VALUES (1, '2026-09-08', 42.0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Any attempted write is a failure, even if values happen to match:
+        // rundown navigation must not touch the playlist time_shift state.
+        sqlx::query("CREATE TRIGGER reject_stat_update BEFORE UPDATE ON channels BEGIN SELECT RAISE(ABORT, 'unexpected status write'); END")
+            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE rundown_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                seek REAL NOT NULL DEFAULT 0.0,
+                out REAL NOT NULL DEFAULT 0.0,
+                duration REAL NOT NULL DEFAULT 0.0,
+                duration_audio REAL NOT NULL DEFAULT 0.0,
+                title TEXT,
+                ad INTEGER NOT NULL DEFAULT 0,
+                custom_filter TEXT NOT NULL DEFAULT '',
+                audio TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                updated_at INTEGER
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE rundown_state (
+                channel_id INTEGER PRIMARY KEY,
+                head_item_id INTEGER,
+                head_start_epoch REAL NOT NULL DEFAULT 0.0,
+                drained INTEGER NOT NULL DEFAULT 0,
+                takeover INTEGER NOT NULL DEFAULT 0,
+                revision INTEGER NOT NULL DEFAULT 0
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut config = PlayoutConfig::default();
+        config.general.channel_id = 1;
+        config.playlist.start_sec = Some(0.0);
+        config.processing.mode = ProcessMode::Rundown;
+
+        ChannelManager::new(
+            pool,
+            Channel {
+                id: 1,
+                time_shift: 42.0,
+                ..Channel::default()
+            },
+            config,
+            tokio_util::sync::CancellationToken::new(),
+            SystemStat::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn seed_rundown_item(manager: &ChannelManager, position: i64, duration: f64) -> i64 {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO rundown_items (channel_id, position, source, out, duration)
+            VALUES (1, $1, 'clip.mp4', $2, $2) RETURNING id",
+        )
+        .bind(position)
+        .bind(duration)
+        .fetch_one(&manager.db_pool)
+        .await
+        .unwrap();
+
+        id
+    }
+
+    #[tokio::test]
+    async fn rundown_back_moves_head_to_the_previous_item() {
+        let manager = rundown_manager().await;
+        seed_rundown_item(&manager, 0, 30.0).await;
+        let b = seed_rundown_item(&manager, 1, 30.0).await;
+        let c = seed_rundown_item(&manager, 2, 30.0).await;
+        handles::set_rundown_head(&manager.db_pool, 1, Some(c), 100.0, false, false)
+            .await
+            .unwrap();
+
+        let response = control_state(&manager.db_pool, &manager, &PlayerCtl::Back)
+            .await
+            .unwrap();
+
+        assert_eq!(response["operation"], "move_to_last");
+        let state = handles::select_rundown_state(&manager.db_pool, 1).await;
+        assert_eq!(state.head_item_id, Some(b));
+        assert!(state.takeover);
+        assert!(!state.drained);
+    }
+
+    #[tokio::test]
+    async fn rundown_back_on_the_first_item_does_not_interrupt() {
+        let manager = rundown_manager().await;
+        let a = seed_rundown_item(&manager, 0, 30.0).await;
+        let _b = seed_rundown_item(&manager, 1, 30.0).await;
+        handles::set_rundown_head(&manager.db_pool, 1, Some(a), 100.0, false, false)
+            .await
+            .unwrap();
+
+        let response = control_state(&manager.db_pool, &manager, &PlayerCtl::Back)
+            .await
+            .unwrap();
+
+        assert!(response.get("operation").is_none());
+        let state = handles::select_rundown_state(&manager.db_pool, 1).await;
+        assert_eq!(state.head_item_id, Some(a));
+        assert_eq!(state.head_start_epoch, 100.0);
+        assert_eq!(state.revision, 1);
+        assert!(
+            manager
+                .playback_control
+                .lock()
+                .await
+                .try_activate_live()
+                .is_some(),
+            "a command that cannot move the cursor must not skip the current clip"
+        );
+    }
+
+    #[tokio::test]
+    async fn rundown_next_moves_head_to_the_following_item() {
+        let manager = rundown_manager().await;
+        let a = seed_rundown_item(&manager, 0, 30.0).await;
+        let b = seed_rundown_item(&manager, 1, 30.0).await;
+        handles::set_rundown_head(&manager.db_pool, 1, Some(a), 100.0, false, false)
+            .await
+            .unwrap();
+
+        let response = control_state(&manager.db_pool, &manager, &PlayerCtl::Next)
+            .await
+            .unwrap();
+
+        assert_eq!(response["operation"], "move_to_next");
+        let state = handles::select_rundown_state(&manager.db_pool, 1).await;
+        assert_eq!(state.head_item_id, Some(b));
+        assert!(state.takeover);
+    }
+
+    #[tokio::test]
+    async fn rundown_next_on_the_last_item_does_not_drain_the_queue() {
+        let manager = rundown_manager().await;
+        seed_rundown_item(&manager, 0, 30.0).await;
+        let c = seed_rundown_item(&manager, 2, 30.0).await;
+        handles::set_rundown_head(&manager.db_pool, 1, Some(c), 100.0, false, false)
+            .await
+            .unwrap();
+
+        let response = control_state(&manager.db_pool, &manager, &PlayerCtl::Next)
+            .await
+            .unwrap();
+
+        assert!(response.get("operation").is_none());
+        let state = handles::select_rundown_state(&manager.db_pool, 1).await;
+        assert_eq!(state.head_item_id, Some(c));
+        assert!(!state.drained);
+        assert!(
+            manager
+                .playback_control
+                .lock()
+                .await
+                .try_activate_live()
+                .is_some(),
+            "the last item must not be skipped into the filler"
+        );
+    }
+
+    #[tokio::test]
+    async fn rundown_reset_restarts_the_current_item_from_a_drained_cursor() {
+        let manager = rundown_manager().await;
+        let c = seed_rundown_item(&manager, 2, 30.0).await;
+        handles::set_rundown_head(&manager.db_pool, 1, Some(c), 100.0, true, false)
+            .await
+            .unwrap();
+
+        let response = control_state(&manager.db_pool, &manager, &PlayerCtl::Reset)
+            .await
+            .unwrap();
+
+        assert_eq!(response["operation"], "reset_playout_state");
+        let state = handles::select_rundown_state(&manager.db_pool, 1).await;
+        assert_eq!(state.head_item_id, Some(c));
+        assert!(state.takeover);
+        assert!(!state.drained);
+    }
+
+    #[tokio::test]
+    async fn rundown_commands_without_a_head_do_not_interrupt() {
+        let manager = rundown_manager().await;
+
+        for command in [PlayerCtl::Back, PlayerCtl::Next, PlayerCtl::Reset] {
+            let response = control_state(&manager.db_pool, &manager, &command)
+                .await
+                .unwrap();
+
+            assert!(response.get("operation").is_none());
+            assert!(
+                manager
+                    .playback_control
+                    .lock()
+                    .await
+                    .try_activate_live()
+                    .is_some(),
+                "no head means no cursor move and no skip"
+            );
+        }
+
+        let state = handles::select_rundown_state(&manager.db_pool, 1).await;
+        assert_eq!(state.head_item_id, None);
     }
 
     #[tokio::test]

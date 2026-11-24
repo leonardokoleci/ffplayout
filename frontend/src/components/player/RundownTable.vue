@@ -170,11 +170,7 @@ async function deleteSelectedRows() {
         try {
             await rundownStore.deleteItem(row.id)
         } catch (error) {
-            indexStore.msgAlert(
-                'error',
-                error instanceof Error ? error.message : String(error),
-                4,
-            )
+            indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
             await rundownStore.fetchQueue()
 
             return
@@ -288,11 +284,7 @@ async function pasteClipboard() {
 
         flashRows(freshUids)
     } catch (error) {
-        indexStore.msgAlert(
-            'error',
-            error instanceof Error ? error.message : String(error),
-            4,
-        )
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
         await rundownStore.fetchQueue()
     }
 
@@ -327,10 +319,7 @@ function handleRowDragStart(event: DragEvent, item: RundownItemView) {
 
     // Only a drag that carries the whole selection gets the count badge.
     multiDragGhost(event, selection.length, t('player.selectedCount', { n: selection.length }))
-    event.dataTransfer?.setData(
-        RUNDOWN_ROW_DRAG_TYPE,
-        JSON.stringify(selection.map((entry) => entry.id)),
-    )
+    event.dataTransfer?.setData(RUNDOWN_ROW_DRAG_TYPE, JSON.stringify(selection.map((entry) => entry.id)))
 }
 
 function handleRowDragEnd() {
@@ -393,8 +382,7 @@ async function insertSources(sources: any[], index: number) {
     for (const file of sources) {
         const after = anchorAtEnd ? null : (rundownStore.items.find((entry) => entry.uid === anchorUid)?.position ?? -1)
 
-        const sourcePath =
-            file.source ?? `${mediaStore.folderTree.source}/${file.name}`.replace(/\\/g, '/')
+        const sourcePath = file.source ?? `${mediaStore.folderTree.source}/${file.name}`.replace(/\\/g, '/')
 
         const knownIds = new Set(rundownStore.items.map((entry) => entry.id))
 
@@ -450,9 +438,7 @@ async function reorderRows(event: DragEvent) {
 
     try {
         for (const id of ids) {
-            const after = anchorUid
-                ? (rundownStore.items.find((entry) => entry.uid === anchorUid)?.position ?? -1)
-                : -1
+            const after = anchorUid ? (rundownStore.items.find((entry) => entry.uid === anchorUid)?.position ?? -1) : -1
 
             await rundownStore.moveItem(id, after)
 
@@ -461,11 +447,7 @@ async function reorderRows(event: DragEvent) {
 
         flashRows(ids.map((id) => String(id)))
     } catch (error) {
-        indexStore.msgAlert(
-            'error',
-            error instanceof Error ? error.message : String(error),
-            4,
-        )
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
         await rundownStore.fetchQueue()
     }
 }
@@ -502,11 +484,7 @@ async function onNativeDrop(event: DragEvent) {
     try {
         await insertSources(sources, nativeDropIndex(event, rundownStore.items))
     } catch (error) {
-        indexStore.msgAlert(
-            'error',
-            error instanceof Error ? error.message : String(error),
-            4,
-        )
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
         await rundownStore.fetchQueue()
     }
 }

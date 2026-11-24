@@ -72,6 +72,7 @@ fn prepare_manual(
     preparation: PreparationService,
     browser: Option<std::path::PathBuf>,
 ) -> Result<ClipGraphics> {
+    let mut omissions = Vec::new();
     let (renderer, mut schedule) = prepare_scene_budgeted(
         &Value::Array(vec![data.clone()]),
         root,
@@ -80,10 +81,14 @@ fn prepare_manual(
             duration_us: i64::MAX / 4,
             channel,
             browser,
+            omissions: Some(&mut omissions),
         },
         cancelled,
         Some(preparation),
     )?;
+    if let Some(reason) = omissions.first() {
+        anyhow::bail!("graphic source omitted: {reason}");
+    }
 
     if data.get("duration").is_none_or(Value::is_null)
         && data.get("hold").is_none_or(Value::is_null)

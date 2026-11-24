@@ -15,7 +15,7 @@ use super::{
     auxiliary::AuxiliaryDecoder,
     avif,
     logo::LogoOverlay,
-    preparation::{self, SourcePreparation},
+    preparation::{self, Crop, SourcePreparation},
 };
 
 pub struct SourceFrame {
@@ -42,6 +42,7 @@ pub struct LogoDecoder {
     time_base: Rational,
     default_duration_us: i64,
     style: LogoStyle,
+    crop: Option<Crop>,
     canvas: (u32, u32),
     dimensions: (u32, u32),
     origin: Option<i64>,
@@ -57,6 +58,7 @@ impl LogoDecoder {
         style: LogoStyle,
         width: u32,
         height: u32,
+        crop: Option<Crop>,
     ) -> Result<Self> {
         let association = avif::streams(&input)?;
         let stream = association
@@ -78,10 +80,26 @@ impl LogoDecoder {
             100_000
         }
         .max(1);
+        if let Some((x, y, width, height)) = crop {
+            ensure!(
+                width >= 2
+                    && height >= 2
+                    && width <= 8192
+                    && height <= 8192
+                    && width.is_multiple_of(2)
+                    && height.is_multiple_of(2),
+                "graphics crop size must be even and within 2..8192"
+            );
+            ensure!(
+                u64::from(x) + u64::from(width) <= u64::from(decoder.width())
+                    && u64::from(y) + u64::from(height) <= u64::from(decoder.height()),
+                "graphics crop exceeds the source dimensions"
+            );
+        }
         let dimensions = logo_dimensions(
             style.scale.as_deref(),
-            decoder.width(),
-            decoder.height(),
+            crop.map_or(decoder.width(), |(_, _, width, _)| width),
+            crop.map_or(decoder.height(), |(_, _, _, height)| height),
             width,
             height,
         )?;
@@ -114,6 +132,7 @@ impl LogoDecoder {
             time_base,
             default_duration_us,
             style,
+            crop,
             canvas: (width, height),
             dimensions,
             origin: None,
@@ -263,13 +282,23 @@ impl LogoDecoder {
             .or_else(|| preparation::frame_alpha(&decoded))
             .or(self.source_alpha)
             .unwrap_or(Alpha::Straight);
-        let prepared = self.preparation.prepare_with_quality(
-            &decoded,
-            alpha.as_ref(),
-            mode,
-            self.dimensions,
-            self.high_quality,
-        )?;
+        let prepared = if let Some(crop) = self.crop {
+            self.preparation.prepare_cropped(
+                &decoded,
+                alpha.as_ref(),
+                mode,
+                self.dimensions,
+                crop,
+            )?
+        } else {
+            self.preparation.prepare_with_quality(
+                &decoded,
+                alpha.as_ref(),
+                mode,
+                self.dimensions,
+                self.high_quality,
+            )?
+        };
 
         // A format without alpha must become a fully opaque graphics surface.
         let surface = LogoOverlay::from_yuva(&self.style, prepared, self.canvas.0, self.canvas.1)?;
@@ -395,6 +424,7 @@ mod tests {
             },
             64,
             64,
+            None,
         )
         .unwrap()
     }
@@ -485,12 +515,12 @@ mod tests {
             };
 
             if codec::decoder::find_by_name(codec).is_none() {
-                let error = LogoDecoder::new(input, style, 64, 64).err().unwrap();
+                let error = LogoDecoder::new(input, style, 64, 64, None).err().unwrap();
                 assert!(error.to_string().contains(codec));
                 continue;
             }
 
-            let mut decoder = LogoDecoder::new(input, style.clone(), 64, 64).unwrap();
+            let mut decoder = LogoDecoder::new(input, style.clone(), 64, 64, None).unwrap();
             assert_eq!(decoder.decoder.codec().unwrap().name(), codec);
 
             for index in 0..3 {

@@ -1,12 +1,12 @@
-//! Live HTML graphics rendered by a headless browser over the DevTools protocol.
-//! Each source owns one browser process; a tracked worker captures screenshots
-//! continuously while the layer is visible and parks when it is not.
+//! Live HTML graphics rendered by CEF off-screen rendering. Each source owns
+//! one windowless browser; `OnPaint` delivers BGRA pixels directly to the
+//! capture worker, so no DevTools screencast or PNG decode is involved.
 use std::{
-    ffi::OsStr,
-    path::{Path, PathBuf},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -14,15 +14,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwapOption;
-use ffmpeg_next::frame::Video;
-use headless_chrome::{Browser, LaunchOptions, Tab};
 use url::Url;
 
 use crate::{
-    bitmap::StraightRgbaBitmap,
-    preparation::{
-        Cancellation, MediaTask, PreparationService, PreparationWeak, ResourceBudget, ResourceLease,
-    },
+    ffmpeg::cef::{CefBrowser, CefPaint},
+    preparation::{Cancellation, MediaTask, PreparationService, PreparationWeak, ResourceBudget},
     surface::{ColorEncoding, Resource, ResourceKey, SurfaceDescriptor},
 };
 
@@ -32,19 +28,19 @@ use crate::ffmpeg::{
         overlay::{OverlayFrame, alpha_bounds, chroma_alpha},
         scene::CpuScene,
     },
-    text::rgba_to_yuva420p,
+    text::bgra_to_yuva420p,
 };
 
 use super::animation::PreparedSurface;
+use super::preparation::Crop;
 
 /// The rendered page is bounded to keep screenshots and composition bounded.
 const MAX_SIZE: u32 = 8192;
 const DEFAULT_SIZE: (u32, u32) = (1280, 720);
 /// Cooperative preparation deadline, matching the other source preparations.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
-const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
-/// Screenshots cost real render work; pacing avoids burning CPU for tiny pages.
-const CAPTURE_INTERVAL: Duration = Duration::from_millis(25);
+/// Browser-rendered frames arrive asynchronously; wait this long for the next one.
+const FRAME_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug)]
 pub enum HtmlTarget<'a> {
@@ -78,10 +74,14 @@ struct Shared {
     latest: ArcSwapOption<OverlayFrame>,
     inactive: AtomicBool,
     failed: AtomicBool,
+    frames_since_wake: AtomicU64,
+    wake_seq: AtomicU64,
+    stall_reported: AtomicBool,
 }
 
 pub(in crate::ffmpeg) struct HtmlSource {
     shared: Arc<Shared>,
+    browser: Arc<CefBrowser>,
     poster: Arc<OverlayFrame>,
     task: MediaTask,
     wanted: AtomicBool,
@@ -89,15 +89,14 @@ pub(in crate::ffmpeg) struct HtmlSource {
 
 struct CaptureTarget {
     budget: ResourceBudget,
-    frame_bytes: usize,
     width: u32,
     height: u32,
+    crop: Option<Crop>,
 }
 
 impl HtmlSource {
     fn start(
-        tab: Arc<Tab>,
-        browser: Browser,
+        browser: Arc<CefBrowser>,
         poster: Arc<OverlayFrame>,
         target: CaptureTarget,
         service: &PreparationService,
@@ -106,20 +105,60 @@ impl HtmlSource {
             latest: ArcSwapOption::new(Some(poster.clone())),
             inactive: AtomicBool::new(true),
             failed: AtomicBool::new(false),
+            frames_since_wake: AtomicU64::new(0),
+            wake_seq: AtomicU64::new(0),
+            stall_reported: AtomicBool::new(false),
         });
         let state = shared.clone();
+        let capture_browser = browser.clone();
         let context = CaptureContext {
-            tab,
+            browser: capture_browser,
             shared: state,
             budget: target.budget,
-            frame_bytes: target.frame_bytes,
             width: target.width,
             height: target.height,
+            crop: target.crop,
         };
-        let task = service.spawn_media(move |stop| run_capture_loop(context, browser, stop))?;
+        let task = service.spawn_media(move |stop| {
+            if catch_unwind(AssertUnwindSafe(|| {
+                run_capture_loop(context, stop);
+            }))
+            .is_err()
+            {
+                log::error!(
+                    "HTML graphic capture worker crashed; the layer retains its last captured frame"
+                );
+            }
+        })?;
+        let watchdog = shared.clone();
+        service.spawn_media(move |stop| {
+            let mut observed_wake = 0;
+            let mut observed_frames = 0;
+            while !stop.is_cancelled() {
+                thread::sleep(Duration::from_secs(10));
+                if watchdog.inactive.load(Ordering::Acquire) {
+                    continue;
+                }
+                let wake = watchdog.wake_seq.load(Ordering::Acquire);
+                let frames = watchdog.frames_since_wake.load(Ordering::Acquire);
+                if wake != observed_wake {
+                    observed_wake = wake;
+                    observed_frames = frames;
+                    watchdog.stall_reported.store(false, Ordering::Release);
+                    continue;
+                }
+                if frames == observed_frames
+                    && !watchdog.stall_reported.swap(true, Ordering::AcqRel)
+                {
+                    log::warn!("HTML graphic produced no frames for over 10 s");
+                }
+                observed_frames = frames;
+            }
+        })?;
 
         Ok(Self {
             shared,
+            browser,
             poster,
             task,
             wanted: AtomicBool::new(false),
@@ -129,6 +168,9 @@ impl HtmlSource {
     pub(in crate::ffmpeg) fn at(&self, _elapsed_us: i64) -> Option<Arc<OverlayFrame>> {
         self.wanted.store(true, Ordering::Release);
         if self.shared.inactive.swap(false, Ordering::AcqRel) {
+            self.shared.frames_since_wake.store(0, Ordering::Release);
+            self.shared.wake_seq.fetch_add(1, Ordering::AcqRel);
+            self.browser.set_visible(true);
             self.task.wake();
         }
 
@@ -155,7 +197,8 @@ impl HtmlSource {
 
     pub(in crate::ffmpeg) fn suspend(&self) {
         self.begin_frame(i64::MIN);
-        if self.shared.inactive.swap(true, Ordering::AcqRel) {
+        if !self.shared.inactive.swap(true, Ordering::AcqRel) {
+            self.browser.set_visible(false);
             self.task.wake();
         }
     }
@@ -172,192 +215,182 @@ struct PreparedFrame {
 }
 
 struct CaptureContext {
-    tab: Arc<Tab>,
+    browser: Arc<CefBrowser>,
     shared: Arc<Shared>,
     budget: ResourceBudget,
-    frame_bytes: usize,
     width: u32,
     height: u32,
+    crop: Option<Crop>,
 }
 
-fn run_capture_loop(context: CaptureContext, browser: Browser, stop: Cancellation) {
+fn run_capture_loop(context: CaptureContext, stop: Cancellation) {
     let CaptureContext {
-        tab,
+        browser,
         shared,
         budget,
-        frame_bytes,
         width,
         height,
+        crop,
     } = context;
-    // Dropping the browser terminates the child process when the loop exits.
-    let _keep_alive = browser;
+    log::info!("HTML graphic CEF capture worker started");
+    let mut first_frame = true;
+    let mut capture_started = Instant::now();
+
     while !stop.is_cancelled() {
         if shared.inactive.load(Ordering::Acquire) {
-            // Release the prepared pixels; the poster stays available in HtmlSource.
-            shared.latest.store(None);
-            thread::park();
+            loop {
+                thread::park_timeout(FRAME_WAIT);
+                if stop.is_cancelled() || !shared.inactive.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            first_frame = true;
+            capture_started = Instant::now();
+
             continue;
         }
-        if let Ok(lease) = budget.reserve(frame_bytes) {
-            let captured = capture_overlay(&tab, width, height, lease)
-                .inspect(|overlay| shared.latest.store(Some(overlay.clone())));
-            if let Err(error) = captured
-                && !shared.failed.swap(true, Ordering::AcqRel)
-            {
-                log::warn!("HTML graphic capture failed; retaining ready pixels: {error:#}");
+
+        let Some(paint) = browser.wait_for_paint(FRAME_WAIT) else {
+            continue;
+        };
+
+        match paint_frame(&paint, Some(&budget), width, height, crop) {
+            Ok(asset) => {
+                let overlay = asset.surface;
+                shared.frames_since_wake.fetch_add(1, Ordering::AcqRel);
+                shared.failed.store(false, Ordering::Release);
+                shared.stall_reported.store(false, Ordering::Release);
+                shared.latest.store(Some(overlay));
+                if first_frame {
+                    first_frame = false;
+                    log::info!(
+                        "first HTML graphic CEF frame received in {} ms",
+                        capture_started.elapsed().as_millis()
+                    );
+                }
             }
+            Err(error) if !shared.failed.swap(true, Ordering::AcqRel) => {
+                log::warn!("HTML graphic CEF frame failed; retaining ready pixels: {error:#}");
+            }
+            Err(_) => {}
         }
-        thread::park_timeout(CAPTURE_INTERVAL);
     }
+
+    log::info!("HTML graphic CEF capture worker stopped");
 }
 
-fn capture_overlay(
-    tab: &Tab,
+fn paint_frame(
+    paint: &CefPaint,
+    budget: Option<&ResourceBudget>,
     width: u32,
     height: u32,
-    lease: ResourceLease,
-) -> Result<Arc<OverlayFrame>> {
-    let frame = capture_yuva(tab, width, height)?;
-    let alpha = chroma_alpha(&frame, width, height);
-    let bounds = alpha_bounds(&frame);
-    let overlay = Arc::new(OverlayFrame {
-        lease: Some(lease),
-        frame,
-        bounds,
-        chroma_alpha: alpha,
-        width,
-        height,
-        x: 0,
-        y: 0,
-        opacity: 255,
-    });
-
-    Ok(overlay)
-}
-
-fn capture_yuva(tab: &Tab, width: u32, height: u32) -> Result<Video> {
-    let format = headless_chrome::protocol::cdp::Page::CaptureScreenshotFormatOption::Png;
-    let png = tab.capture_screenshot(format, None, None, true)?;
-    let decoded = image::load_from_memory(&png)
-        .context("decoding browser screenshot")?
-        .into_rgba8();
-    let (decoded_width, decoded_height) = (decoded.width(), decoded.height());
+    crop: Option<Crop>,
+) -> Result<PreparedFrame> {
     ensure!(
-        decoded_width == width && decoded_height == height,
-        "browser screenshot is {decoded_width}x{decoded_height}, expected {width}x{height}"
+        paint.width == width && paint.height == height,
+        "CEF paint frame is {}x{}, expected {width}x{height}",
+        paint.width,
+        paint.height
+    );
+    ensure!(
+        paint.bgra.len() == width as usize * height as usize * 4,
+        "CEF paint buffer has {} bytes, expected {}",
+        paint.bgra.len(),
+        width as usize * height as usize * 4
     );
 
-    let bitmap = StraightRgbaBitmap {
-        width,
-        height,
-        pixels: decoded.into_raw(),
-    };
-
-    rgba_to_yuva420p(&bitmap)
-}
-
-fn launch_browser(width: u32, height: u32, configured: Option<&Path>) -> Result<Browser> {
-    let mut builder = LaunchOptions::default_builder();
-    if let Some(path) = browser_binary(configured) {
-        builder.path(Some(path));
-    }
-    builder.window_size(Some((width, height)));
-    builder.args(vec![
-        OsStr::new("--disable-gpu"),
-        OsStr::new("--hide-scrollbars"),
-        OsStr::new("--mute-audio"),
-        OsStr::new("--no-first-run"),
-    ]);
-    let options = builder
-        .build()
-        .map_err(|error| anyhow::anyhow!("building headless browser options failed: {error}"))?;
-
-    Browser::new(options).context(
-        "launching a headless browser for HTML graphics (install Chrome, Chromium or Edge, \
-         or set FFP_HTML_BROWSER to the browser executable)",
-    )
-}
-
-fn browser_binary(configured: Option<&Path>) -> Option<PathBuf> {
-    configured
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            std::env::var_os("FFP_HTML_BROWSER")
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-        })
-}
-
-fn screenshot_asset(
-    tab: &Tab,
-    width: u32,
-    height: u32,
-    budget: Option<&ResourceBudget>,
-) -> Result<PreparedFrame> {
-    let frame = capture_yuva(tab, width, height)?;
-    let alpha = chroma_alpha(&frame, width, height);
-    let bounds = alpha_bounds(&frame);
-    let descriptor = yuva_descriptor(&frame, bounds, alpha.len(), ColorEncoding::Bt601Limited)?;
+    let region = crop.unwrap_or((0, 0, width, height));
+    let video = bgra_to_yuva420p(&paint.bgra, width, height, region)?;
+    let (width, height) = (video.width(), video.height());
+    let alpha = chroma_alpha(&video, width, height);
+    let bounds = alpha_bounds(&video);
+    let descriptor = yuva_descriptor(&video, bounds, alpha.len(), ColorEncoding::Bt601Limited)?;
     let lease = budget
         .map(|budget| budget.reserve(descriptor.storage_bytes))
-        .transpose()?;
-    let surface = Arc::new(OverlayFrame {
-        lease,
-        frame,
-        bounds,
-        chroma_alpha: alpha,
-        width,
-        height,
-        x: 0,
-        y: 0,
-        opacity: 255,
-    });
+        .transpose()
+        .context("HTML graphic frame budget exhausted")?;
 
     Ok(PreparedFrame {
-        surface,
+        surface: Arc::new(OverlayFrame {
+            lease,
+            frame: video,
+            bounds,
+            chroma_alpha: alpha,
+            width,
+            height,
+            x: 0,
+            y: 0,
+            opacity: 255,
+        }),
         descriptor,
     })
 }
 
+fn paint_asset(paint: &CefPaint, budget: Option<&ResourceBudget>) -> Result<PreparedFrame> {
+    paint_frame(paint, budget, paint.width, paint.height, None)
+}
+
+fn validate_geometry(width: u32, height: u32, crop: Option<Crop>) -> Result<()> {
+    ensure!(
+        width >= 2
+            && height >= 2
+            && width <= MAX_SIZE
+            && height <= MAX_SIZE
+            && width.is_multiple_of(2)
+            && height.is_multiple_of(2),
+        "HTML size must be even and within 2..{MAX_SIZE}"
+    );
+
+    if let Some((x, y, crop_width, crop_height)) = crop {
+        ensure!(
+            crop_width >= 2
+                && crop_height >= 2
+                && crop_width <= MAX_SIZE
+                && crop_height <= MAX_SIZE
+                && crop_width.is_multiple_of(2)
+                && crop_height.is_multiple_of(2),
+            "HTML crop size must be even and within 2..{MAX_SIZE}"
+        );
+        ensure!(
+            u64::from(x) + u64::from(crop_width) <= u64::from(width)
+                && u64::from(y) + u64::from(crop_height) <= u64::from(height),
+            "HTML crop exceeds the rendered viewport"
+        );
+    }
+
+    Ok(())
+}
+
 impl CpuScene {
-    /// Prepare a live HTML graphic on a preparation worker: launch a headless
-    /// browser, load the page, capture the poster and start the capture worker.
-    /// The browser process is owned by the worker and terminates with it.
+    /// Prepare a live HTML graphic in a CEF off-screen browser: create the
+    /// windowless browser, capture its first paint as the poster and start the
+    /// capture worker. The browser is shared by the source and terminates with it.
+    /// An optional crop selects a region of the rendered viewport; the layer
+    /// shows exactly that region at its native pixel size.
     pub fn prepare_html(
         &mut self,
         key: ResourceKey,
         target: HtmlTarget<'_>,
         size: Option<(u32, u32)>,
-        browser: Option<&Path>,
+        crop: Option<Crop>,
+        _browser: Option<&Path>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Arc<Resource>> {
         let (width, height) = size.unwrap_or(DEFAULT_SIZE);
-        ensure!(
-            width > 0
-                && height > 0
-                && width <= MAX_SIZE
-                && height <= MAX_SIZE
-                && width.is_multiple_of(2)
-                && height.is_multiple_of(2),
-            "HTML size must be even and within 2..{MAX_SIZE}"
-        );
+        validate_geometry(width, height, crop)?;
         let url = target.navigate_url()?;
         let started = Instant::now();
         let cancelled = || cancelled() || started.elapsed() > PREPARE_TIMEOUT;
         ensure!(!cancelled(), "HTML graphic preparation cancelled");
-        let browser = launch_browser(width, height, browser)?;
-        let tab = browser.new_tab()?;
-        tab.set_default_timeout(LOAD_TIMEOUT);
-        tab.set_transparent_background_color()?;
-        tab.navigate_to(&url)?;
-        tab.wait_until_navigated()?;
-        // Give scripts a short settle window before the poster capture.
-        thread::sleep(Duration::from_millis(100));
-        ensure!(!cancelled(), "HTML graphic preparation cancelled");
-        let asset = screenshot_asset(&tab, width, height, self.budget.as_ref())?;
+        if _browser.is_some() {
+            log::warn!("FFP_HTML_BROWSER is ignored by the CEF HTML graphics backend");
+        }
+        let browser = CefBrowser::new(&url, width, height)?;
+        let first_paint = browser
+            .wait_for_paint(PREPARE_TIMEOUT)
+            .context("waiting for the first CEF paint")?;
+        let asset = paint_asset(&first_paint, self.budget.as_ref())?;
         let poster = asset.surface.clone();
-        let frame_bytes = asset.descriptor.storage_bytes;
         let Some(service) = self.preparation.as_ref().and_then(PreparationWeak::upgrade) else {
             // Without a channel service there is no worker slot; publish the
             // static capture rather than failing the take.
@@ -369,14 +402,13 @@ impl CpuScene {
         };
 
         let live = HtmlSource::start(
-            tab,
             browser,
             poster,
             CaptureTarget {
                 budget: service.budget(),
-                frame_bytes,
                 width,
                 height,
+                crop,
             },
             &service,
         )?;
@@ -398,7 +430,7 @@ impl Drop for HtmlSource {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{path::PathBuf, time::Duration};
 
     use super::*;
 
@@ -417,6 +449,7 @@ mod tests {
                     HtmlTarget::File(&file),
                     size,
                     None,
+                    None,
                     || false,
                 )
                 .is_err()
@@ -428,10 +461,30 @@ mod tests {
                 HtmlTarget::Url("ftp://example.invalid/overlay.html"),
                 Some((8, 8)),
                 None,
+                None,
                 || false,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn html_crop_geometry_is_validated() {
+        assert!(validate_geometry(8, 8, None).is_ok());
+        assert!(validate_geometry(8, 8, Some((0, 0, 8, 8))).is_ok());
+        assert!(validate_geometry(8, 8, Some((3, 1, 4, 6))).is_ok());
+
+        for crop in [
+            (0, 0, 8, 16),
+            (0, 0, 3, 8),
+            (0, 0, 8, 3),
+            (0, 0, 0, 8),
+            (8, 0, 2, 2),
+            (0, 8, 2, 2),
+            (u32::MAX, 0, 2, 2),
+        ] {
+            assert!(validate_geometry(8, 8, Some(crop)).is_err());
+        }
     }
 
     /// Browser rendering depends on an installed Chrome/Chromium/Edge binary;
@@ -445,9 +498,10 @@ mod tests {
             HtmlTarget::File(&storage().join("html_test_page.html")),
             Some((64, 32)),
             None,
+            None,
             || false,
         ) else {
-            eprintln!("skipping: no headless browser available");
+            eprintln!("skipping: CEF runtime is unavailable");
             assert!(service.shutdown(Duration::from_secs(1)));
             return;
         };

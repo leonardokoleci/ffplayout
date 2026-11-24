@@ -42,11 +42,7 @@ export const useRundown = defineStore('rundown', {
                 this.headItemId = data.head_item_id
                 this.items = data.items.map((item) => ({ ...item, uid: String(item.id) }))
             } catch (error) {
-                useIndex().msgAlert(
-                    'error',
-                    error instanceof Error ? error.message : String(error),
-                    4,
-                )
+                useIndex().msgAlert('error', error instanceof Error ? error.message : String(error), 4)
             }
         },
 
@@ -65,17 +61,14 @@ export const useRundown = defineStore('rundown', {
         /** Probe a source against the requested trim values and get the
          * validated seek/out/duration the queue would store. */
         async probeSource(payload: { source: string; seek?: number; out?: number; duration?: number }) {
-            return await authFetch<RundownTrim>(
-                `/api/rundown/${useConfig().channels[useConfig().i]?.id}/probe`,
-                {
-                    method: 'POST',
-                    headers: {
-                        'content-type': 'application/json;charset=UTF-8',
-                        ...useAuth().authHeader,
-                    },
-                    body: JSON.stringify(payload),
+            return await authFetch<RundownTrim>(`/api/rundown/${useConfig().channels[useConfig().i]?.id}/probe`, {
+                method: 'POST',
+                headers: {
+                    'content-type': 'application/json;charset=UTF-8',
+                    ...useAuth().authHeader,
                 },
-            )
+                body: JSON.stringify(payload),
+            })
         },
 
         async addItem(payload: Partial<RundownItem> & { source: string; after_position?: number | null }) {
@@ -88,7 +81,10 @@ export const useRundown = defineStore('rundown', {
             await this.fetchQueue()
         },
 
-        async editItem(itemId: number, patch: Partial<Pick<RundownItem, 'in' | 'out' | 'title' | 'ad' | 'custom_filter' | 'audio'>>) {
+        async editItem(
+            itemId: number,
+            patch: Partial<Pick<RundownItem, 'in' | 'out' | 'title' | 'ad' | 'custom_filter' | 'audio'>>,
+        ) {
             await authFetch(`/api/rundown/${useConfig().channels[useConfig().i]?.id}/item/${itemId}`, {
                 method: 'PATCH',
                 headers: { 'content-type': 'application/json;charset=UTF-8', ...useAuth().authHeader },

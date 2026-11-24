@@ -392,6 +392,7 @@ pub(crate) mod tests {
                 AnimationOptions {
                     high_quality: true,
                     size: Some((16, 16)),
+                    crop: None,
                     repeat: Repeat::Forever,
                     completion: Completion::Hide,
                 },
@@ -475,6 +476,7 @@ pub(crate) mod tests {
                 AnimationOptions {
                     high_quality: true,
                     size: Some((16, 16)),
+                    crop: None,
                     repeat: Repeat::Forever,
                     completion: Completion::Hide,
                 },

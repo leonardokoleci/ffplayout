@@ -650,3 +650,53 @@ fn standard_scaling_matches_legacy_but_never_skips_premultiplied_normalization()
         }
     }
 }
+
+#[test]
+fn crop_extracts_the_requested_region_and_rejects_invalid_rectangles() {
+    let mut input = frame::Video::new(Pixel::RGBA64LE, 8, 4);
+    input.set_color_space(Space::RGB);
+    let stride = input.stride(0);
+
+    for y in 0..4 {
+        for x in 0..8 {
+            let rgba: [u16; 4] = if x < 4 {
+                [65535, 0, 0, 65535]
+            } else {
+                [0, 0, 65535, 65535]
+            };
+
+            for (channel, value) in rgba.into_iter().enumerate() {
+                input.data_mut(0)
+                    [y * stride + x * 8 + channel * 2..y * stride + x * 8 + channel * 2 + 2]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+
+    let mut preparation = SourcePreparation::default();
+    let output = preparation
+        .prepare_cropped(&input, None, Alpha::Straight, (4, 4), (4, 0, 4, 4))
+        .unwrap();
+    assert_eq!((output.width(), output.height()), (4, 4));
+    assert_eq!(output.data(3)[0], 255);
+    // The cropped region contains only the right half: blue.
+    assert!(output.data(1)[0].abs_diff(240) <= 1);
+    assert!(output.data(2)[0].abs_diff(110) <= 1);
+
+    let mut preparation = SourcePreparation::default();
+    assert!(
+        preparation
+            .prepare_cropped(&input, None, Alpha::Straight, (8, 4), (4, 0, 8, 4))
+            .is_err()
+    );
+    assert!(
+        preparation
+            .prepare_cropped(&input, None, Alpha::Straight, (8, 4), (0, 0, 4, 8))
+            .is_err()
+    );
+    assert!(
+        preparation
+            .prepare_cropped(&input, None, Alpha::Straight, (8, 4), (0, 0, 3, 4))
+            .is_err()
+    );
+}

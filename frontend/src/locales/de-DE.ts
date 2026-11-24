@@ -7,6 +7,10 @@ export default {
         animationCache: 'Animationscache (MiB)',
         animationCacheHelp:
             'Obergrenze pro Quelle, Speicher wird bei Bedarf belegt. Standard: 128 MiB; Bereich: 32–1024 MiB. Das gemeinsame Kanalbudget gilt weiterhin. Änderungen gelten für neu geladene Grafiken; bestehende Layer zum Neuladen einblenden/starten. Kein Playout-Neustart nötig. Das Programmlogo wird im Hintergrund neu geladen.',
+        browserExecutable: 'Browser für HTML-Grafiken',
+        browserExecutablePlaceholder: 'Automatische Erkennung',
+        browserExecutableHelp:
+            'Optionaler Pfad zu Chrome, Chromium oder Edge für HTML-Playlist-Grafiken. Leer lassen für automatische Erkennung; die Umgebungsvariable FFP_HTML_BROWSER wird ebenfalls berücksichtigt.',
         unnamedLayer: 'Layer {id}',
         untilStop: 'Bis zum Ausblenden oder bis die Quelle zu Ende abgespielt wurde',
         repeatHelp:
@@ -58,11 +62,12 @@ export default {
             'Bei kleinen Grafiken ist der gestrichelte Verschieberahmen vergrößert. Der Skaliergriff rechts unten bleibt verfügbar.',
         title: 'Positionsvorschau',
         move: 'Grafik ziehen oder mit Pfeiltasten verschieben',
-        resize: 'Proportional skalieren (Pfeiltasten: 2 px, Umschalt: 10 px)',
+        resize: 'Frei skalieren (Umschalt für Seitenverhältnis der Quelle; Pfeiltasten: 2 px, Umschalt: 10 px)',
         fit: 'In die Programmfläche einpassen',
         placeholder: 'Grafik',
-        help: 'Positionsvorschau ohne Video und Fade-Zeiten. Grafik ziehen oder Pfeiltasten verwenden (2 px; Umschalt: 10 px). Der Eckgriff skaliert mit dem Seitenverhältnis der Quelle. Größenänderungen gelten beim nächsten Grafik- bzw. Clipstart. Beim Ziehen nahe der horizontalen oder vertikalen Mitte rastet die Grafik ein; Hilfslinien zeigen die Ausrichtung.',
+        help: 'Positionsvorschau ohne Video und Fade-Zeiten. Grafik ziehen oder Pfeiltasten verwenden (2 px; Umschalt: 10 px). Der Eckgriff ändert Breite und Höhe unabhängig voneinander; beim Skalieren mit Umschalt bleibt das Seitenverhältnis der Quelle erhalten. Größenänderungen gelten beim nächsten Grafik- bzw. Clipstart. Beim Ziehen nahe der horizontalen oder vertikalen Mitte rastet die Grafik ein; Hilfslinien zeigen die Ausrichtung.',
         unavailable: 'Der Browser kann dieses Format nicht darstellen. Der Positionsrahmen bleibt bedienbar.',
+        html: 'Live-HTML-Seite: Die Vorschau läuft in deinem Browser, im Stream rendert sie der Headless-Browser. Der gestrichelte Rahmen ist der Viewport; Größe explizit setzen, sonst gilt 1280 × 720. Mit Beschneidung zeigt die Grafik diesen Bereich der gerenderten Seite in ihrer nativen Größe.',
     },
     graphicsEditor: {
         sourceResolution: 'Quellauflösung',
@@ -78,11 +83,15 @@ export default {
         at: 'Zeitpunkt (s)',
         action: 'Aktion',
         visible: 'Sichtbar',
-        source: 'Grafikdatei',
+        source: 'Quelle (Datei oder URL)',
+        sourcePlaceholder: 'https://example.com/overlay.html oder graphics/lower-third.html',
         position: 'Position',
         opacity: 'Deckkraft (0–1)',
         z_index: 'Z-Index',
         size: 'Quellgröße überschreiben (sonst Originalgröße)',
+        crop: 'Quelle beschneiden (X/Y-Versatz und Bereich in Quellpixeln)',
+        cropHelp:
+            'Ziehe den Rahmen, um den sichtbaren Bereich zu wählen; der Eckgriff verändert die Größe. Die Felder X/Y/Breite/Höhe enthalten die genauen Werte.',
         width: 'Breite (px)',
         height: 'Höhe (px)',
         fade_in: 'Einblenden (s)',
@@ -125,8 +134,9 @@ export default {
             layer: 'Layer-IDs müssen nicht negative, sicher darstellbare Ganzzahlen sein.',
             position: 'Positionen und Z-Index müssen vorzeichenbehaftete 32-Bit-Ganzzahlen sein.',
             opacity: 'Die Deckkraft muss zwischen 0 und 1 liegen.',
-            source: 'Wähle eine lokale Grafikdatei; entfernte URLs sind nicht unterstützt.',
+            source: 'Gib eine lokale Grafikdatei, eine .html/.htm-Seite oder eine http(s)-URL für eine live HTML-Grafik ein.',
             size: 'Breite und Höhe müssen gerade Ganzzahlen zwischen 2 und 8192 sein.',
+            crop: 'Beschneidungsversätze müssen nichtnegative Ganzzahlen sein; Breite und Höhe müssen gerade Ganzzahlen zwischen 2 und 8192 sein.',
             repeat: 'Wähle eine positive ganze Anzahl oder Endlos.',
             repeatHold: 'Wiederholte Fades brauchen eine explizite begrenzte Dauer und eine positive sichtbare Dauer.',
             activeLayer:
@@ -144,8 +154,7 @@ export default {
         empty: 'Keine passenden Dateien oder Ordner.',
         select: 'Datei auswählen',
         selectDirectory: 'Aktuellen Ordner auswählen',
-        fallback:
-            'Der bisherige Pfad ist nicht verfügbar. Ein verfügbarer Ordner wurde geöffnet.',
+        fallback: 'Der bisherige Pfad ist nicht verfügbar. Ein verfügbarer Ordner wurde geöffnet.',
     },
     ok: 'OK',
     cancel: 'Abbrechen',
@@ -276,12 +285,14 @@ export default {
         jumpOut: 'Zum Out-Punkt',
         previewTrim: 'Trim-Vorschau',
         resetTrim: 'Vollständiger Clip',
-        trimHelp: 'Spulen Sie die Vorschau und setzen Sie mit In-Punkt / Out-Punkt einen Schnitt, oder geben Sie exakte Zeitcodes ein.',
+        trimHelp:
+            'Spulen Sie die Vorschau und setzen Sie mit In-Punkt / Out-Punkt einen Schnitt, oder geben Sie exakte Zeitcodes ein.',
         timelineZoom: 'Zoom',
         zoomFit: 'Einpassen',
         pause: 'Pause',
         editTimecode: 'Zeitcode durch Klick bearbeiten',
-        trimLoadError: 'Die Vorschau konnte nicht geladen werden. Die Datei fehlt möglicherweise, ist nicht lesbar oder im Browser nicht abspielbar.',
+        trimLoadError:
+            'Die Vorschau konnte nicht geladen werden. Die Datei fehlt möglicherweise, ist nicht lesbar oder im Browser nicht abspielbar.',
     },
     media: {
         notExists: 'Speicher existiert nicht!',

@@ -7,6 +7,10 @@ export default {
         animationCache: 'Animation cache (MiB)',
         animationCacheHelp:
             'Maximum per source, allocated as needed. Default: 128 MiB; range: 32–1024 MiB. The shared channel budget still applies. Changes apply to newly loaded graphics; use Take/Start to reload an existing layer. No playout restart is needed. The Program Logo is reloaded in the background.',
+        browserExecutable: 'HTML browser executable',
+        browserExecutablePlaceholder: 'Automatic detection',
+        browserExecutableHelp:
+            'Optional path to Chrome, Chromium or Edge for HTML playlist graphics. Leave empty for automatic detection; the FFP_HTML_BROWSER environment variable is also honored.',
         unnamedLayer: 'Layer {id}',
         untilStop: 'Until Stop or finite source end',
         repeatHelp:
@@ -57,11 +61,12 @@ export default {
         compact: 'Small graphics have a larger dashed drag area. The bottom-right resize handle remains available.',
         title: 'Position preview',
         move: 'Move graphic with drag or arrow keys',
-        resize: 'Resize proportionally (arrow keys: 2 px, Shift: 10 px)',
+        resize: 'Resize freely (hold Shift for source aspect; arrows: 2 px, Shift: 10 px)',
         fit: 'Fit into program canvas',
         placeholder: 'Graphic',
-        help: 'Placement preview without video or fade timing. Drag the graphic or use arrow keys (2 px; Shift: 10 px). The corner handle resizes using the source aspect ratio. Size changes apply when the graphic or clip is started again. Drag near the horizontal or vertical center to snap; guide lines mark the alignment.',
+        help: 'Placement preview without video or fade timing. Drag the graphic or use arrow keys (2 px; Shift: 10 px). The corner handle stretches width and height independently; hold Shift while resizing to keep the source aspect ratio. Size changes apply when the graphic or clip is started again. Drag near the horizontal or vertical center to snap; guide lines mark the alignment.',
         unavailable: 'The browser cannot preview this format. The placement rectangle remains editable.',
+        html: 'Live HTML page: the preview runs in your browser and the stream renders it in the headless browser. The dashed rectangle is the viewport; set Size explicitly or it defaults to 1280 × 720. With a crop the layer shows that region of the rendered page at its native size.',
     },
     graphicsEditor: {
         sourceResolution: 'Source resolution',
@@ -77,11 +82,15 @@ export default {
         at: 'Time (s)',
         action: 'Action',
         visible: 'Visible',
-        source: 'Graphic file',
+        source: 'Source (file or URL)',
+        sourcePlaceholder: 'https://example.com/overlay.html or graphics/lower-third.html',
         position: 'Position',
         opacity: 'Opacity (0–1)',
         z_index: 'Z-index',
         size: 'Override source size (otherwise original dimensions)',
+        crop: 'Crop the source (X/Y offset and region in source pixels)',
+        cropHelp:
+            'Drag the rectangle to choose the visible region; the corner handle resizes it. The X/Y/Width/Height fields hold exact values.',
         width: 'Width (px)',
         height: 'Height (px)',
         fade_in: 'Fade-in (s)',
@@ -124,8 +133,9 @@ export default {
             layer: 'Layer IDs must be nonnegative safe integers.',
             position: 'Positions and Z-index must be signed 32-bit integers.',
             opacity: 'Opacity must be between 0 and 1.',
-            source: 'Select a local graphic file; remote URLs are unsupported.',
+            source: 'Enter a local graphic file, an .html/.htm page, or an http(s) URL for a live HTML graphic.',
             size: 'Width and height must be even integers between 2 and 8192.',
+            crop: 'Crop offsets must be nonnegative integers; width and height must be even integers between 2 and 8192.',
             repeat: 'Choose a positive integer count or Forever.',
             repeatHold: 'Repeating fades need an explicit finite duration and a positive visible duration.',
             activeLayer: 'This layer is still active. Clear it or wait until its fade finishes before taking it again.',
@@ -142,8 +152,7 @@ export default {
         empty: 'No matching files or folders.',
         select: 'Select file',
         selectDirectory: 'Select current folder',
-        fallback:
-            'The previous path is unavailable. An available folder has been opened.',
+        fallback: 'The previous path is unavailable. An available folder has been opened.',
     },
     ok: 'OK',
     cancel: 'Cancel',
@@ -279,7 +288,8 @@ export default {
         zoomFit: 'Fit',
         pause: 'Pause',
         editTimecode: 'Click to edit timecode',
-        trimLoadError: 'The preview could not be loaded. The file may be missing, unreadable, or not playable in the browser.',
+        trimLoadError:
+            'The preview could not be loaded. The file may be missing, unreadable, or not playable in the browser.',
     },
     media: {
         notExists: 'The folder does not exist.',

@@ -174,7 +174,10 @@ async function saveRecording() {
                         >
                             {{ t('config.recordingCurrentStream') }}
                         </option>
-                        <option value="hls_variant" :disabled="!configuredOutputs.some((output) => output.mode === 'hls')">
+                        <option
+                            value="hls_variant"
+                            :disabled="!configuredOutputs.some((output) => output.mode === 'hls')"
+                        >
                             {{ t('config.recordingHlsVariant') }}
                         </option>
                         <option value="encode">{{ t('config.recordingEncode') }}</option>

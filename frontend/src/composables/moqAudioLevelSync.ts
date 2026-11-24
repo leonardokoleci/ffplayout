@@ -95,9 +95,11 @@ export function synchronizeMoqAudioLevel(player: PlaybackMeterClient, update: (l
                     positionChanged = Date.now()
                 }
                 // A frozen playhead must not freeze the program meter as well.
-                show(Date.now() - positionChanged >= 500
-                    ? currentLevel
-                    : timeline.at(position + MEASUREMENT_HALF_WINDOW_MS))
+                show(
+                    Date.now() - positionChanged >= 500
+                        ? currentLevel
+                        : timeline.at(position + MEASUREMENT_HALF_WINDOW_MS),
+                )
             }
             if (player.controls.paused.peek()) {
                 show(currentLevel)

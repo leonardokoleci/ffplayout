@@ -102,6 +102,9 @@ async fn saved_settings_and_requested_states_survive_fresh_manager_and_restore_f
     )
     .await
     .unwrap();
+    // Without a fixed media root the fresh manager anchors to the current
+    // directory; restore must resolve saved sources inside the fixture root.
+    *fresh.storage.root.write().await = root.clone();
     fresh.is_alive.store(true, Ordering::SeqCst);
     fresh.graphics.resume();
     begin_restore(&fresh).await;
@@ -215,6 +218,50 @@ async fn bad_settings_stale_revisions_and_layer_limit_never_overwrite_saved_defi
             .as_array()
             .unwrap()
             .is_empty()
+    );
+    pool.close().await;
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn html_file_and_url_sources_are_saved_non_http_schemes_are_rejected() {
+    let (manager, pool) = test_support::channel_manager().await;
+    let root = manager.storage.root.read().await.clone();
+    tokio::fs::write(root.join("overlay.html"), "<html></html>")
+        .await
+        .unwrap();
+
+    let mut revision = saved(&manager, 0, 1, "overlay.html").await;
+    revision = command(
+        manager.clone(),
+        revision,
+        json!({"action":"save","layer":2,"settings":{"source":"https://example.com/overlay.html"}}),
+    )
+    .await
+    .unwrap();
+    let (_, rows) = handles::select_graphic_layers(&pool, 1).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1].settings["source"],
+        "https://example.com/overlay.html"
+    );
+    assert!(
+        command(
+            manager.clone(),
+            revision,
+            json!({"action":"save","layer":3,"settings":{"source":"ftp://example.invalid/x.html"}})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        command(
+            manager.clone(),
+            revision,
+            json!({"action":"save","layer":3,"settings":{"source":"../outside.html"}})
+        )
+        .await
+        .is_err()
     );
     pool.close().await;
     tokio::fs::remove_dir_all(root).await.unwrap();

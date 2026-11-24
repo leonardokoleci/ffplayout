@@ -43,19 +43,35 @@ test('logo sizing round-trips both axes and automatic aspect ratio in existing s
     assert.equal(formatLogoSize({ mode: 'pixels', width: '', height: '' }), '-1:-1')
 })
 
-test('corner resizing uses program pixels and source aspect ratio at different preview scales', () => {
+test('corner resizing stretches width and height independently in program pixels', () => {
     assert.deepEqual(graphicResizeSize([1280, 720], [80, 45], [1920, 1080], [480, 270], [3840, 2160]), [1600, 900])
-    assert.deepEqual(graphicResizeSize([1280, 720], [80, 90], [1920, 1080], [480, 540], [3840, 2160]), [1600, 900])
-    assert.deepEqual(graphicResizeSize([360, 640], [45, 80], [1920, 1080], [960, 540], [1080, 1920]), [450, 800])
-    const [width, height] = graphicResizeSize([1000, 1000], [0, 0], [1280, 720], [640, 360], [16, 9])
+    assert.deepEqual(graphicResizeSize([1280, 720], [80, 90], [1920, 1080], [480, 270], [3840, 2160]), [1600, 1080])
+    assert.deepEqual(graphicResizeSize([360, 640], [-45, 80], [1920, 1080], [960, 540], [1080, 1920]), [270, 800])
+    assert.deepEqual(graphicResizeSize([1280, 720], [10, 0], [1920, 1080], [480, 270]), [1320, 720])
+    assert.deepEqual(graphicResizeSize([1280, 720], [0, 10], [1920, 1080], [480, 270]), [1280, 760])
+})
+
+test('locked corner resizing projects the drag onto the source aspect ratio', () => {
+    assert.deepEqual(
+        graphicResizeSize([1280, 720], [80, 45], [1920, 1080], [480, 270], [3840, 2160], true),
+        [1600, 900],
+    )
+    assert.deepEqual(
+        graphicResizeSize([1280, 720], [80, 90], [1920, 1080], [480, 540], [3840, 2160], true),
+        [1600, 900],
+    )
+    assert.deepEqual(graphicResizeSize([360, 640], [45, 80], [1920, 1080], [960, 540], [1080, 1920], true), [450, 800])
+    const [width, height] = graphicResizeSize([1000, 1000], [0, 0], [1280, 720], [640, 360], [16, 9], true)
     assert.ok(Math.abs(width * 9 - height * 16) <= 25, 'a stretched override must return to the source aspect ratio')
 })
 
-test('proportional resizing stays even and within the compositor bounds', () => {
-    assert.deepEqual(graphicResizeSize([1280, 720], [1e9, 1e9], [1920, 1080], [480, 270], [16, 9]), [8192, 4608])
-    assert.deepEqual(graphicResizeSize([1280, 720], [-1e9, -1e9], [1920, 1080], [480, 270], [16, 9]), [4, 2])
-    assert.deepEqual(graphicResizeSize([1280, 720], [10, 10], [1920, 1080], [0, 0], [16, 9]), [1280, 720])
-    assert.deepEqual(graphicResizeSize([1280, 720], [Infinity, NaN], [1920, 1080], [480, 270], [16, 9]), [1280, 720])
+test('free and proportional resizing stay even and within the compositor bounds', () => {
+    assert.deepEqual(graphicResizeSize([1280, 720], [1e9, 1e9], [1920, 1080], [480, 270]), [8192, 8192])
+    assert.deepEqual(graphicResizeSize([1280, 720], [-1e9, -1e9], [1920, 1080], [480, 270]), [2, 2])
+    assert.deepEqual(graphicResizeSize([1280, 720], [1e9, 1e9], [1920, 1080], [480, 270], [16, 9], true), [8192, 4608])
+    assert.deepEqual(graphicResizeSize([1280, 720], [-1e9, -1e9], [1920, 1080], [480, 270], [16, 9], true), [4, 2])
+    assert.deepEqual(graphicResizeSize([1280, 720], [10, 10], [1920, 1080], [0, 0]), [1280, 720])
+    assert.deepEqual(graphicResizeSize([1280, 720], [Infinity, NaN], [1920, 1080], [480, 270]), [1280, 720])
 })
 
 test('fitting oversized and portrait sources preserves aspect and makes corner handles reachable', () => {
@@ -111,6 +127,17 @@ test('top-left resizing anchors the bottom-right corner through growth, shrinkag
         position: [100, 60],
         size: [1600, 900],
     })
+    assert.deepEqual(graphicResizeFromCorner([100, 60], [1280, 720], [80, 10], [1920, 1080], [480, 270], [16, 9]), {
+        position: [100, 60],
+        size: [1600, 760],
+    })
+    assert.deepEqual(
+        graphicResizeFromCorner([100, 60], [1280, 720], [80, 10], [1920, 1080], [480, 270], [16, 9], false, true),
+        {
+            position: [100, 60],
+            size: [1540, 866],
+        },
+    )
 })
 
 test('tiny selections expand only the interaction frame and keep a reachable drag area at canvas edges', () => {

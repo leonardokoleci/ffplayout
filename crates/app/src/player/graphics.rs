@@ -51,6 +51,8 @@ enum GraphicAction {
         #[serde(default)]
         size: Option<(u32, u32)>,
         #[serde(default)]
+        crop: Option<(u32, u32, u32, u32)>,
+        #[serde(default)]
         position: (i32, i32),
         #[serde(default = "full_opacity")]
         opacity: f64,
@@ -428,6 +430,7 @@ impl GraphicsPreparer {
                     duration_us,
                     channel,
                     browser,
+                    omissions: None,
                 },
                 || cancellation.is_cancelled() || completion.is_cancelled(),
                 Some(preparation),
@@ -471,6 +474,7 @@ struct Asset {
     source: AssetSource,
     html: bool,
     size: Option<(u32, u32)>,
+    crop: Option<(u32, u32, u32, u32)>,
     source_repeat: u32,
     source_end: SourceEnd,
     high_quality: bool,
@@ -499,17 +503,21 @@ fn prepare_scene(
             duration_us,
             channel,
             browser: None,
+            omissions: None,
         },
         cancelled,
         Some(ff_graphics::preparation::PreparationService::default()),
     )
 }
 
-struct SceneRequest {
+struct SceneRequest<'a> {
     canvas: (u32, u32),
     duration_us: i64,
     channel: i32,
     browser: Option<PathBuf>,
+    /// Collects the reason each omitted graphic source failed. Manual layers
+    /// must surface them; playlist clips only warn and omit the layer.
+    omissions: Option<&'a mut Vec<String>>,
 }
 
 fn prepare_scene_budgeted(
@@ -524,7 +532,9 @@ fn prepare_scene_budgeted(
         duration_us,
         channel,
         browser,
+        omissions,
     } = request;
+    let mut omissions = omissions;
     let array = data
         .as_array()
         .context("graphics must be an array of events")?;
@@ -556,6 +566,7 @@ fn prepare_scene_budgeted(
                 source,
                 high_quality,
                 size,
+                crop,
                 position,
                 opacity,
                 z_index,
@@ -572,6 +583,15 @@ fn prepare_scene_budgeted(
                     duration.is_none() || hold.is_none(),
                     "use duration or hold, not both"
                 );
+                if let Some((_, _, width, height)) = crop {
+                    ensure!(
+                        (2..=8192).contains(&width)
+                            && (2..=8192).contains(&height)
+                            && width.is_multiple_of(2)
+                            && height.is_multiple_of(2),
+                        "graphics crop must be even and within 2..8192"
+                    );
+                }
                 let mut transition = Transition {
                     fade_in_us: microseconds(fade_in)? as u64,
                     hold_us: hold
@@ -599,52 +619,64 @@ fn prepare_scene_budgeted(
                 let lowered = source.to_ascii_lowercase();
                 let html = lowered.ends_with(".html") || lowered.ends_with(".htm");
                 let asset_source = if source.contains("://") {
-                    ensure!(
-                        lowered.starts_with("http://") || lowered.starts_with("https://"),
-                        "remote graphic sources must use http or https"
-                    );
-                    // A remote source is always rendered as an HTML page.
-                    AssetSource::Remote(source.clone())
-                } else {
-                    let (path, _, _) =
-                        norm_abs_path(root, &source).map_err(|error| anyhow!("{error}"))?;
-
-                    AssetSource::Local(path)
-                };
-                let resource = {
-                    let asset = Asset {
-                        source: asset_source,
-                        html,
-                        size,
-                        source_repeat: source_repeat.count(),
-                        high_quality,
-                        source_end,
-                    };
-                    if let Some(resource) = assets.get(&asset) {
-                        resource.clone()
+                    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+                        // A remote source is always rendered as an HTML page.
+                        Ok(AssetSource::Remote(source.clone()))
                     } else {
-                        ensure!(assets.len() < 64, "graphics asset limit exceeded (64)");
-                        let key = ResourceKey {
-                            id: assets.len() as u64 + 1,
-                            revision: assets.len() as u64 + 1,
+                        Err(anyhow!("remote graphic sources must use http or https"))
+                    }
+                } else {
+                    norm_abs_path(root, &source)
+                        .map(|(path, _, _)| AssetSource::Local(path))
+                        .map_err(|error| anyhow!("{error}"))
+                };
+                let resource = match asset_source {
+                    Err(error) => {
+                        warn!(channel = channel; "Playlist graphic {source:?} omitted: {error:#}");
+                        if let Some(errors) = omissions.as_deref_mut() {
+                            errors.push(format!("{source:?}: {error:#}"));
+                        }
+                        None
+                    }
+                    Ok(asset_source) => {
+                        let asset = Asset {
+                            source: asset_source,
+                            html,
+                            size,
+                            crop,
+                            source_repeat: source_repeat.count(),
+                            high_quality,
+                            source_end,
                         };
-                        let resource = match prepare_source(
-                            &mut renderer,
-                            key,
-                            &asset,
-                            source_repeat.playback(),
-                            browser.as_deref(),
-                            &cancelled,
-                        ) {
-                            Ok(resource) => Some(resource),
-                            Err(error) => {
-                                warn!(channel = channel; "Playlist graphic {source:?} omitted: {error:#}");
-                                None
-                            }
-                        };
-                        assets.insert(asset, resource.clone());
+                        if let Some(resource) = assets.get(&asset) {
+                            resource.clone()
+                        } else {
+                            ensure!(assets.len() < 64, "graphics asset limit exceeded (64)");
+                            let key = ResourceKey {
+                                id: assets.len() as u64 + 1,
+                                revision: assets.len() as u64 + 1,
+                            };
+                            let resource = match prepare_source(
+                                &mut renderer,
+                                key,
+                                &asset,
+                                source_repeat.playback(),
+                                browser.as_deref(),
+                                &cancelled,
+                            ) {
+                                Ok(resource) => Some(resource),
+                                Err(error) => {
+                                    warn!(channel = channel; "Playlist graphic {source:?} omitted: {error:#}");
+                                    if let Some(errors) = omissions.as_deref_mut() {
+                                        errors.push(format!("{source:?}: {error:#}"));
+                                    }
+                                    None
+                                }
+                            };
+                            assets.insert(asset, resource.clone());
 
-                        resource
+                            resource
+                        }
                     }
                 };
                 let Some(resource) = resource else {
@@ -741,7 +773,7 @@ fn prepare_source(
             AssetSource::Remote(url) => HtmlTarget::Url(url),
         };
 
-        return renderer.prepare_html(key, target, asset.size, browser, cancelled);
+        return renderer.prepare_html(key, target, asset.size, asset.crop, browser, cancelled);
     }
     let AssetSource::Local(path) = &asset.source else {
         return Err(anyhow!("remote graphic sources must use http or https"));
@@ -750,7 +782,13 @@ fn prepare_source(
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
     {
-        return renderer.prepare_png_with_quality(key, path, asset.size, asset.high_quality);
+        return renderer.prepare_png_with_quality(
+            key,
+            path,
+            asset.size,
+            asset.crop,
+            asset.high_quality,
+        );
     }
     renderer.prepare_animation(
         key,
@@ -758,6 +796,7 @@ fn prepare_source(
         AnimationOptions {
             high_quality: asset.high_quality,
             size: asset.size,
+            crop: asset.crop,
             repeat,
             completion: match asset.source_end {
                 SourceEnd::Hide => Completion::Hide,
@@ -975,14 +1014,21 @@ mod tests {
         let selected = schedule.frame_at(Some(1_000_000)).unwrap();
         assert_eq!(selected.scene.layers.len(), 1);
         assert_eq!(selected.scene.layers[0].spec.id, LayerId(2));
-        // Non-http(s) remote schemes are rejected before any browser is launched.
-        assert!(
-            compile(
-                json!([{"at":0,"action":"take","layer":1,"source":"ftp://example.invalid/overlay.html"}]),
-                1_000_000
-            )
-            .is_err()
-        );
+        // A valid local HTML file resolves inside storage without launching a
+        // browser: the odd size is rejected first and the layer is omitted.
+        let schedule = compile(
+            json!([{"at":0,"action":"take","layer":1,"source":"../lower-third.html","size":[8,4]}]),
+            1_000_000,
+        )
+        .unwrap();
+        assert!(schedule.frame_at(Some(500_000)).is_none());
+        // Non-http(s) remote schemes are rejected the same way.
+        let schedule = compile(
+            json!([{"at":0,"action":"take","layer":1,"source":"ftp://example.invalid/overlay.html"}]),
+            1_000_000,
+        )
+        .unwrap();
+        assert!(schedule.frame_at(Some(500_000)).is_none());
     }
 
     #[test]

@@ -176,9 +176,7 @@ function selectPlaylistRow(index: number, event: MouseEvent) {
 
         if (from >= 0) {
             const [start, end] = from <= to ? [from, to] : [to, from]
-            playlistStore.selectedUids = playlistStore.playlist
-                .slice(start, end + 1)
-                .map((entry) => entry.uid)
+            playlistStore.selectedUids = playlistStore.playlist.slice(start, end + 1).map((entry) => entry.uid)
         }
 
         return
@@ -301,8 +299,7 @@ function onPlaylistKeydown(event: KeyboardEvent) {
 
     if (event.ctrlKey || event.metaKey) {
         const key = event.key.toLowerCase()
-        const action =
-            key === 'c' ? copySelected : key === 'x' ? cutSelected : key === 'v' ? pasteClipboard : null
+        const action = key === 'c' ? copySelected : key === 'x' ? cutSelected : key === 'v' ? pasteClipboard : null
 
         if (action && action()) {
             event.preventDefault()
@@ -336,10 +333,7 @@ function handleRowDragStart(event: DragEvent, item: PlaylistItem) {
 
     // Only a drag that carries the whole selection gets the count badge.
     multiDragGhost(event, selection.length, t('player.selectedCount', { n: selection.length }))
-    event.dataTransfer?.setData(
-        PLAYLIST_ROW_DRAG_TYPE,
-        JSON.stringify(selection.map((entry) => entry.uid)),
-    )
+    event.dataTransfer?.setData(PLAYLIST_ROW_DRAG_TYPE, JSON.stringify(selection.map((entry) => entry.uid)))
 }
 
 function handleRowDragEnd() {
@@ -401,9 +395,7 @@ function reorderRows(event: DragEvent) {
     if (!dragged.length) return
 
     const index = nativeDropIndex(event, playlistStore.playlist)
-    const draggedBefore = playlistStore.playlist
-        .slice(0, index)
-        .filter((item) => draggedSet.has(item.uid)).length
+    const draggedBefore = playlistStore.playlist.slice(0, index).filter((item) => draggedSet.has(item.uid)).length
     const rest = playlistStore.playlist.filter((item) => !draggedSet.has(item.uid))
 
     rest.splice(index - draggedBefore, 0, ...dragged)

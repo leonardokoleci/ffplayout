@@ -75,7 +75,7 @@ impl LogoOverlay {
             return Err(anyhow!("logo opacity must be between 0.0 and 1.0"));
         }
 
-        let mut decoder = LogoDecoder::new(ictx, config.clone(), output_width, output_height)
+        let mut decoder = LogoDecoder::new(ictx, config.clone(), output_width, output_height, None)
             .with_context(|| format!("opening logo {source_label}"))?;
         let first = decoder
             .next_frame()

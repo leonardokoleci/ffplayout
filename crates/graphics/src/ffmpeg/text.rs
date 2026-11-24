@@ -1,7 +1,7 @@
 //! Prepare a straight-alpha text bitmap for the YUV420 compositor.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ffmpeg_next::{
     frame,
     util::{
@@ -9,10 +9,12 @@ use ffmpeg_next::{
         format::pixel::Pixel,
     },
 };
+use rayon::prelude::*;
 
 use crate::{
     animation::{TextPlayback, TextPreparation},
     bitmap::StraightRgbaBitmap,
+    ffmpeg::execution,
     preparation::ResourceBudget,
     style::TextStyle,
     text::rasterize_overlay_text_bounded,
@@ -166,6 +168,217 @@ pub(super) fn rgba_to_yuva420p(bitmap: &StraightRgbaBitmap) -> Result<frame::Vid
     Ok(frame)
 }
 
+static UNPREMULTIPLY: OnceLock<[[u8; 256]; 256]> = OnceLock::new();
+static LUMA: OnceLock<([u16; 256], [u16; 256], [u16; 256])> = OnceLock::new();
+
+fn luma_tables() -> (
+    &'static [u16; 256],
+    &'static [u16; 256],
+    &'static [u16; 256],
+) {
+    let tables = LUMA.get_or_init(|| {
+        let mut red = [0_u16; 256];
+        let mut green = [0_u16; 256];
+        let mut blue = [0_u16; 256];
+        for value in 0..=255_u16 {
+            red[value as usize] = 66 * value;
+            green[value as usize] = 129 * value;
+            blue[value as usize] = 25 * value;
+        }
+        (red, green, blue)
+    });
+
+    (&tables.0, &tables.1, &tables.2)
+}
+
+pub(super) fn unpremultiply(alpha: u8, value: u8) -> u8 {
+    if alpha == 0 {
+        return 0;
+    }
+    if alpha == 255 {
+        return value;
+    }
+
+    UNPREMULTIPLY.get_or_init(|| {
+        let mut table = [[0_u8; 256]; 256];
+        for alpha in 1_u16..=255 {
+            for value in 0_u16..=255 {
+                table[alpha as usize][value as usize] =
+                    ((value * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+        table
+    })[alpha as usize][value as usize]
+}
+
+/// Convert a premultiplied BGRA rectangle straight into YUVA420P. Cropping and
+/// chroma coverage are handled while reading the source, avoiding an
+/// intermediate straight RGBA bitmap and one division per color channel.
+pub(super) fn bgra_to_yuva420p(
+    bgra: &[u8],
+    source_width: u32,
+    source_height: u32,
+    region: (u32, u32, u32, u32),
+) -> Result<frame::Video> {
+    let (x, y, width, height) = region;
+    ensure!(
+        width >= 2 && height >= 2 && width.is_multiple_of(2) && height.is_multiple_of(2),
+        "YUVA420P region must be even and at least 2x2"
+    );
+    ensure!(
+        u64::from(x) + u64::from(width) <= u64::from(source_width)
+            && u64::from(y) + u64::from(height) <= u64::from(source_height),
+        "YUVA420P region exceeds its source"
+    );
+    ensure!(
+        bgra.len() == source_width as usize * source_height as usize * 4,
+        "BGRA source has {} bytes, expected {}",
+        bgra.len(),
+        source_width as usize * source_height as usize * 4
+    );
+
+    let mut frame = frame::Video::new(Pixel::YUVA420P, width, height);
+    frame.set_color_space(Space::SMPTE170M);
+    frame.set_color_range(Range::MPEG);
+
+    let (width, height) = (width as usize, height as usize);
+    let source_stride = source_width as usize * 4;
+    let (x, y) = (x as usize, y as usize);
+    let y_stride = frame.stride(0);
+    let u_stride = frame.stride(1);
+    let v_stride = frame.stride(2);
+    let alpha_stride = frame.stride(3);
+    let (luma_r, luma_g, luma_b) = luma_tables();
+    let shared_pool = execution::try_shared();
+
+    let fill_luma = |row: usize, target: &mut [u8]| {
+        let source_row = (y + row) * source_stride + x * 4;
+        for (column, pixel) in target[..width].iter_mut().enumerate() {
+            let source = source_row + column * 4;
+            let alpha = bgra[source + 3];
+            let (red, green, blue) = if alpha == 255 {
+                (bgra[source + 2], bgra[source + 1], bgra[source])
+            } else {
+                (
+                    unpremultiply(alpha, bgra[source + 2]),
+                    unpremultiply(alpha, bgra[source + 1]),
+                    unpremultiply(alpha, bgra[source]),
+                )
+            };
+            *pixel = ((luma_r[red as usize] + luma_g[green as usize] + luma_b[blue as usize] + 128)
+                >> 8) as u8
+                + 16;
+        }
+    };
+
+    let y_plane = frame.data_mut(0);
+    if let Some(shared) = shared_pool.as_ref() {
+        shared.pool.install(|| {
+            y_plane
+                .par_chunks_mut(y_stride)
+                .enumerate()
+                .take(height)
+                .for_each(|(row, target)| fill_luma(row, target));
+        });
+    } else {
+        for (row, target) in y_plane.chunks_mut(y_stride).enumerate().take(height) {
+            fill_luma(row, target);
+        }
+    }
+
+    let fill_alpha = |row: usize, target: &mut [u8]| {
+        let source_row = (y + row) * source_stride + x * 4 + 3;
+        for (column, pixel) in target[..width].iter_mut().enumerate() {
+            *pixel = bgra[source_row + column * 4];
+        }
+    };
+
+    let alpha_plane = frame.data_mut(3);
+    if let Some(shared) = shared_pool.as_ref() {
+        shared.pool.install(|| {
+            alpha_plane
+                .par_chunks_mut(alpha_stride)
+                .enumerate()
+                .take(height)
+                .for_each(|(row, target)| fill_alpha(row, target));
+        });
+    } else {
+        for (row, target) in alpha_plane
+            .chunks_mut(alpha_stride)
+            .enumerate()
+            .take(height)
+        {
+            fill_alpha(row, target);
+        }
+    }
+
+    let chroma_width = width / 2;
+    let chroma_height = height / 2;
+    let mut u_values = vec![0_u8; chroma_width * chroma_height];
+    let mut v_values = vec![0_u8; chroma_width * chroma_height];
+
+    let fill_chroma = |row: usize, u_row: &mut [u8], v_row: &mut [u8]| {
+        for column in 0..chroma_width {
+            let mut red = 0_u32;
+            let mut green = 0_u32;
+            let mut blue = 0_u32;
+            let mut coverage = 0_u32;
+
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let source = (y + row * 2 + dy) * source_stride + (x + column * 2 + dx) * 4;
+                    coverage += u32::from(bgra[source + 3]);
+                    blue += u32::from(bgra[source]);
+                    green += u32::from(bgra[source + 1]);
+                    red += u32::from(bgra[source + 2]);
+                }
+            }
+
+            let rgb = if coverage == 0 {
+                [0; 3]
+            } else {
+                [red, green, blue]
+                    .map(|value| ((value * 255 + coverage / 2) / coverage).min(255) as u8)
+            };
+            let (_, u, v) = rgb_to_yuv(rgb[0], rgb[1], rgb[2]);
+            u_row[column] = u;
+            v_row[column] = v;
+        }
+    };
+
+    if let Some(shared) = shared_pool.as_ref() {
+        shared.pool.install(|| {
+            u_values
+                .par_chunks_mut(chroma_width)
+                .zip(v_values.par_chunks_mut(chroma_width))
+                .enumerate()
+                .for_each(|(row, (u_row, v_row))| fill_chroma(row, u_row, v_row));
+        });
+    } else {
+        for (row, (u_row, v_row)) in u_values
+            .chunks_mut(chroma_width)
+            .zip(v_values.chunks_mut(chroma_width))
+            .enumerate()
+        {
+            fill_chroma(row, u_row, v_row);
+        }
+    }
+
+    let u_plane = frame.data_mut(1);
+    for row in 0..chroma_height {
+        u_plane[row * u_stride..row * u_stride + chroma_width]
+            .copy_from_slice(&u_values[row * chroma_width..(row + 1) * chroma_width]);
+    }
+
+    let v_plane = frame.data_mut(2);
+    for row in 0..chroma_height {
+        v_plane[row * v_stride..row * v_stride + chroma_width]
+            .copy_from_slice(&v_values[row * chroma_width..(row + 1) * chroma_width]);
+    }
+
+    Ok(frame)
+}
+
 fn rgb_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     let r = i32::from(r);
     let g = i32::from(g);
@@ -237,5 +450,50 @@ mod tests {
         assert_eq!(prepared.data(1)[0], u);
         assert_eq!(prepared.data(2)[0], v);
         assert_eq!(chroma_alpha(&prepared, 2, 2), vec![63]);
+    }
+
+    #[test]
+    fn unpremultiply_table_handles_edge_alphas() {
+        assert_eq!(unpremultiply(0, 200), 0);
+        assert_eq!(unpremultiply(255, 77), 77);
+        assert_eq!(unpremultiply(128, 128), 255);
+        assert_eq!(unpremultiply(64, 32), 128);
+    }
+
+    #[test]
+    fn bgra_to_yuva420p_converts_a_cropped_region() {
+        let mut bgra = vec![0_u8; 4 * 4 * 4];
+        let (row, column) = (1_usize, 1_usize);
+        let offset = (row * 4 + column) * 4;
+        bgra[offset..offset + 4].copy_from_slice(&[0, 0, 255, 255]);
+
+        let prepared = bgra_to_yuva420p(&bgra, 4, 4, (1, 1, 2, 2)).unwrap();
+        let (luma, u, v) = rgb_to_yuv(255, 0, 0);
+
+        assert_eq!((prepared.width(), prepared.height()), (2, 2));
+        assert_eq!(prepared.data(0)[0], luma);
+        assert_eq!(prepared.data(3)[0], 255);
+        assert_eq!(prepared.data(1)[0], u);
+        assert_eq!(prepared.data(2)[0], v);
+        assert_eq!(prepared.data(3)[1..4], [0, 0, 0]);
+    }
+
+    #[test]
+    fn premultiplied_bgra_keeps_chroma_at_partial_alpha() {
+        let mut bgra = vec![0_u8; 4 * 4 * 4];
+        for row in 0..2 {
+            for column in 0..2 {
+                let offset = (row * 4 + column) * 4;
+                bgra[offset..offset + 4].copy_from_slice(&[0, 0, 128, 128]);
+            }
+        }
+
+        let prepared = bgra_to_yuva420p(&bgra, 4, 4, (0, 0, 2, 2)).unwrap();
+        let (luma, u, v) = rgb_to_yuv(255, 0, 0);
+
+        assert_eq!(prepared.data(0)[0], luma);
+        assert_eq!(prepared.data(1)[0], u);
+        assert_eq!(prepared.data(2)[0], v);
+        assert_eq!(prepared.data(3)[0], 128);
     }
 }

@@ -9,6 +9,28 @@ pub struct StraightRgbaBitmap {
     pub height: u32,
 }
 
+impl StraightRgbaBitmap {
+    /// Extract a source-relative rectangle. Offsets may be odd because the
+    /// region is cropped in full-color pixels before any YUV conversion.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
+        let mut pixels = vec![0_u8; width as usize * height as usize * 4];
+        let source_stride = self.width as usize * 4;
+        let target_stride = width as usize * 4;
+
+        for row in 0..height as usize {
+            let source = ((y as usize + row) * source_stride) + x as usize * 4;
+            pixels[row * target_stride..(row + 1) * target_stride]
+                .copy_from_slice(&self.pixels[source..source + target_stride]);
+        }
+
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+}
+
 /// Source-over for straight-alpha RGBA, including a translucent destination.
 /// Dividing by the resulting coverage keeps RGB unassociated for later consumers.
 pub fn source_over_straight(destination: &mut [u8; 4], source: [u8; 4]) {
