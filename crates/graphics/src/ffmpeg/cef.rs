@@ -18,10 +18,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use cef::wrap_app;
 use cef::wrap_client;
 use cef::wrap_render_handler;
+use cef::wrap_request_handler;
 use cef::{
     App, Browser, BrowserSettings, Client, ImplApp, ImplBrowser, ImplBrowserHost, ImplClient,
-    ImplCommandLine, ImplRenderHandler, RenderHandler, Settings, WindowInfo, WrapApp, WrapClient,
-    WrapRenderHandler, api_hash, args::Args, browser_host_create_browser_sync, execute_process,
+    ImplCommandLine, ImplRenderHandler, ImplRequestHandler, RenderHandler, RequestHandler,
+    Settings, TerminationStatus, WindowInfo, WrapApp, WrapClient, WrapRenderHandler,
+    WrapRequestHandler, api_hash, args::Args, browser_host_create_browser_sync, execute_process,
     initialize, rc::Rc as _, sys,
 };
 
@@ -248,14 +250,14 @@ pub(crate) struct CefBrowser {
 }
 
 impl CefBrowser {
-    pub(crate) fn new(url: &str, width: u32, height: u32) -> Result<Arc<Self>> {
+    pub(crate) fn new(url: &str, width: u32, height: u32, fps: i32) -> Result<Arc<Self>> {
         let paint: PaintSlot = Arc::new((Mutex::new(None), Condvar::new()));
         let handler_paint = paint.clone();
         let url = url.to_owned();
 
         let id = on_ui(move || {
             let settings = BrowserSettings {
-                windowless_frame_rate: frame_rate(),
+                windowless_frame_rate: fps,
                 background_color: 0,
                 ..Default::default()
             };
@@ -310,6 +312,19 @@ impl CefBrowser {
             UI_BROWSERS.with(|browsers| {
                 if let Some(host) = browsers.borrow().get(&id).and_then(ImplBrowser::host) {
                     host.was_hidden(i32::from(!visible));
+                }
+            });
+        });
+    }
+
+    /// Navigate the page again, restarting its scripts and replacing any
+    /// renderer that CEF terminated after a crash.
+    pub(crate) fn reload(&self) {
+        let id = self.id;
+        let _ = on_ui(move || {
+            UI_BROWSERS.with(|browsers| {
+                if let Some(browser) = browsers.borrow().get(&id) {
+                    browser.reload_ignore_cache();
                 }
             });
         });
@@ -415,20 +430,58 @@ impl PaintHandlerBuilder {
     }
 }
 
+wrap_request_handler! {
+    struct OsrRequestHandlerBuilder;
+
+    impl RequestHandler {
+        fn on_render_process_terminated(
+            &self,
+            browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            error_code: c_int,
+            error_string: Option<&cef::CefString>,
+        ) {
+            let reason = error_string
+                .map(std::string::ToString::to_string)
+                .unwrap_or_default();
+            log::warn!(
+                "CEF render process terminated (code {error_code}): {reason}; reloading the page"
+            );
+            if let Some(browser) = browser {
+                browser.reload_ignore_cache();
+            }
+        }
+    }
+}
+
+impl OsrRequestHandlerBuilder {
+    fn build() -> RequestHandler {
+        Self::new()
+    }
+}
+
 wrap_client! {
     struct OsrClientBuilder {
         render_handler: RenderHandler,
+        request_handler: RequestHandler,
     }
 
     impl Client {
         fn render_handler(&self) -> Option<RenderHandler> {
             Some(self.render_handler.clone())
         }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request_handler.clone())
+        }
     }
 }
 
 impl OsrClientBuilder {
     fn build(handler: OsrPaintHandler) -> Client {
-        Self::new(PaintHandlerBuilder::build(handler))
+        Self::new(
+            PaintHandlerBuilder::build(handler),
+            OsrRequestHandlerBuilder::build(),
+        )
     }
 }

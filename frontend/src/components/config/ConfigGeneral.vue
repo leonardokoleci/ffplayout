@@ -94,7 +94,6 @@ const formatIgnoreLines = computed({
 async function onSubmitPlayout() {
     try {
         const update = await configStore.setPlayoutConfig(configStore.playout)
-        configStore.onetimeInfo = true
         const { requires_restart: requiresRestart } = update
 
         indexStore.msgAlert('success', t('config.updatePlayoutSuccess'), 2)
@@ -282,6 +281,17 @@ async function onSubmitPlayout() {
                             {{ t(`config.processingModes.${mode}`) }}
                         </option>
                     </select>
+                </fieldset>
+
+                <fieldset
+                    v-if="configStore.playout.processing.mode === 'rundown'"
+                    class="fieldset mt-2 rounded-box w-full"
+                >
+                    <label class="fieldset-label text-base-content">
+                        <input v-model="configStore.playout.playlist.infinit" type="checkbox" class="checkbox" />
+                        Infinit
+                    </label>
+                    <p class="fieldset-label items-baseline">{{ t('config.rundownLoopHelp') }}</p>
                 </fieldset>
 
                 <RouterLink

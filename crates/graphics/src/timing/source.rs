@@ -54,7 +54,7 @@ impl LoopDuration {
         }
     }
 
-    /// Finite/forever source playback is independent of a layer's fade cycle.
+    /// Finite/forever source playback is independent of a layer's visibility presentation.
     pub fn playback_position(
         self,
         elapsed_us: i64,

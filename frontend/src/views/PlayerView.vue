@@ -46,6 +46,8 @@ import { authFetch } from '@/composables/authFetch'
 import { browseChannelPaths } from '@/composables/fileBrowser'
 import { stringFormatter, playlistOperations } from '@/composables/helper'
 import { createFilePreviewUrl, storagePreviewPath } from '@/composables/fileAccess'
+import { confirmDialog } from '@/composables/confirm'
+import { rundownColorClass, rundownColors } from '@/composables/rundownFilter'
 import { useAuth } from '@/stores/auth'
 import { useIndex } from '@/stores/index'
 import { useConfig } from '@/stores/config'
@@ -229,15 +231,19 @@ onBeforeMount(() => {
         listDate.value = dayjs(playlistStore.listDate).subtract(1, 'day').format('YYYY-MM-DD')
         beforeDayStart.value = true
     }
-
-    if (configStore.onetimeInfo && configStore.playout.playlist.infinit) {
-        indexStore.msgAlert('warning', t('player.infinitInfo'), 7)
-        configStore.onetimeInfo = false
-    }
 })
 
 function closeGenerator() {
     showPlaylistGenerator.value = false
+}
+
+// The media drawer next to the playlist is a user choice and survives
+// reloads.
+const showMediaDrawer = ref(localStorage.getItem('ffplayout_media_drawer') !== '0')
+
+function toggleMediaDrawer() {
+    showMediaDrawer.value = !showMediaDrawer.value
+    localStorage.setItem('ffplayout_media_drawer', showMediaDrawer.value ? '1' : '0')
 }
 
 function closePlayer() {
@@ -339,6 +345,10 @@ function processSource(process: boolean) {
             title: newSource.value.title || undefined,
             ad: Boolean(newSource.value.ad),
             audio: newSource.value.audio,
+            // Empty strings clear these fields on edit; undefined keeps them.
+            custom_filter: newSource.value.custom_filter ?? undefined,
+            note: newSource.value.note ?? undefined,
+            color: newSource.value.color ?? undefined,
         }
 
         const request =
@@ -465,6 +475,45 @@ async function importToRundown(file: File) {
     }
 }
 
+// Rundown toolbar: search box and color filter feed the table's row
+// visibility; the follow toggle opts into automatic scrolling to the live
+// item (off by default); clearing replaces the queue through the import
+// endpoint.
+const rundownSearch = ref('')
+const rundownColorFilter = ref('')
+const rundownFollow = ref(false)
+
+function selectValue(event: Event): string {
+    return (event.target as HTMLSelectElement).value
+}
+
+async function clearRundown() {
+    const confirmed = await confirmDialog({
+        title: t('player.clearRundown'),
+        message: t('player.clearRundownConfirm'),
+    })
+
+    if (!confirmed) return
+
+    rundownStore.isLoading = true
+
+    try {
+        await authFetch(`/api/rundown/${configStore.channels[configStore.i]?.id}/queue`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json;charset=UTF-8', ...authStore.authHeader },
+            body: JSON.stringify({ program: [] }),
+        })
+
+        await rundownStore.fetchQueue()
+        indexStore.msgAlert('success', t('player.rundownUpdated'), 2)
+    } catch (error) {
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
+        await rundownStore.fetchQueue()
+    } finally {
+        rundownStore.isLoading = false
+    }
+}
+
 async function importPlaylist(imp: boolean) {
     showImportModal.value = false
 
@@ -526,13 +575,14 @@ function rundownExportItems() {
     }))
 }
 
-function downloadTextFile(content: string, fileExtension: string, mediaType: string) {
+function downloadTextFile(content: string, fileExtension: string, mediaType: string, fileName?: string) {
     const blob = new Blob([content], { type: mediaType })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
 
     link.href = url
-    link.download = `rundown_${dayjs().tz(configStore.timezone).format('YYYY-MM-DD_HH-mm')}.${fileExtension}`
+    link.download =
+        fileName ?? `rundown_${dayjs().tz(configStore.timezone).format('YYYY-MM-DD_HH-mm')}.${fileExtension}`
     link.click()
     URL.revokeObjectURL(url)
 }
@@ -569,6 +619,181 @@ function downloadRundownPlaylist(format: 'm3u' | 'json') {
     }
 
     downloadTextFile(`${lines.join('\n')}\n`, 'm3u', 'audio/x-mpegurl')
+}
+
+/* ---------- EPG export ---------- */
+
+/** Display name for an EPG entry: the title, or the file name without
+ * extension. Newlines collapse so one entry stays one line. */
+function epgTitle(item: { title?: string | null; source: string }) {
+    const title = item.title || filename(item.source).replace(/\.[^./\\]+$/, '')
+
+    return (title || item.source).replace(/[\r\n]+/g, ' ').trim()
+}
+
+function xmlEscape(text: string) {
+    return text
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&apos;')
+}
+
+type EpgRawEntry = {
+    start: ReturnType<typeof dayjs>
+    stop: ReturnType<typeof dayjs>
+    title: string
+    source: string
+    clipTitle: string
+}
+
+type EpgEntry = {
+    start: ReturnType<typeof dayjs>
+    stop: ReturnType<typeof dayjs>
+    title: string
+}
+
+function epgBasename(source: string) {
+    return source.split(/[\\/]/).pop() ?? source
+}
+
+/** Collapse consecutive items matching the same enabled EPG rule into one
+ * programme. Uses the rule title and the first start / last stop. Rules are
+ * tried in order and the first match wins, missing rules leave items as-is. */
+function groupEpgEntries(entries: EpgRawEntry[]): EpgEntry[] {
+    const config = configStore.playout.epg_rules
+
+    const fieldText = (entry: EpgRawEntry, field: string) => {
+        switch (field) {
+            case 'path':
+                return entry.source
+            case 'title':
+                return entry.clipTitle
+            default:
+                return epgBasename(entry.source)
+        }
+    }
+
+    const rules: { title: string; regex: RegExp; field: string }[] = []
+
+    for (const rule of config?.enable ? (config.rules ?? []) : []) {
+        if (!rule.enabled || !rule.title.trim()) continue
+
+        try {
+            rules.push({ title: rule.title.trim(), regex: new RegExp(rule.match.pattern), field: rule.match.field })
+        } catch {
+            // Ignore rules whose pattern is not a valid JavaScript expression.
+        }
+    }
+
+    if (!rules.length) return entries.map(({ start, stop, title }) => ({ start, stop, title }))
+
+    const matchIndex = (entry: EpgRawEntry) => {
+        for (let i = 0; i < rules.length; i++) {
+            const rule = rules[i]!
+            if (rule.regex.test(fieldText(entry, rule.field))) return i
+        }
+        return -1
+    }
+
+    const out: EpgEntry[] = []
+    let group: { index: number; start: EpgRawEntry['start']; stop: EpgRawEntry['stop'] } | null = null
+
+    const flush = () => {
+        if (!group) return
+        out.push({ start: group.start, stop: group.stop, title: rules[group.index]!.title })
+        group = null
+    }
+
+    for (const entry of entries) {
+        const index = matchIndex(entry)
+        if (index < 0) {
+            flush()
+            out.push({ start: entry.start, stop: entry.stop, title: entry.title })
+        } else if (group && group.index === index) {
+            group.stop = entry.stop
+        } else {
+            flush()
+            group = { index, start: entry.start, stop: entry.stop }
+        }
+    }
+    flush()
+
+    return out
+}
+
+/** Export the loaded schedule as an EPG file: XMLTV is the standard
+ * interchange format, the text variant is a plain channel schedule
+ * (`HH:MM Title`). Playlist mode exports the loaded day; rundown mode
+ * exports the queue with its projected start times. */
+function downloadEpg(format: 'xml' | 'txt') {
+    const rundown = configStore.playout.processing.mode === 'rundown'
+
+    const entries: EpgRawEntry[] = rundown
+        ? rundownStore.items
+              .filter((item) => item.source)
+              .map((item) => ({
+                  start: dayjs(item.begin_epoch * 1000).tz(configStore.timezone),
+                  stop: dayjs(item.end_epoch * 1000).tz(configStore.timezone),
+                  title: epgTitle(item),
+                  source: item.source,
+                  clipTitle: item.title ?? '',
+              }))
+        : playlistStore.playlist
+              .filter((item) => item.source)
+              .map((item) => {
+                  const start = dayjs.tz(listDate.value, configStore.timezone).add(item.begin, 'second')
+
+                  return {
+                      start,
+                      stop: start.add(Math.max(0, item.out - item.in), 'second'),
+                      title: epgTitle(item),
+                      source: item.source,
+                      clipTitle: item.title ?? '',
+                  }
+              })
+
+    if (!entries.length) return
+
+    const grouped = groupEpgEntries(entries)
+
+    const baseName = rundown
+        ? `epg_rundown_${dayjs().tz(configStore.timezone).format('YYYY-MM-DD_HH-mm')}`
+        : `epg_${listDate.value}`
+
+    if (format === 'txt') {
+        const lines = grouped.map((entry) => `${entry.start.format('HH:mm')} ${entry.title}`)
+
+        downloadTextFile(`${lines.join('\n')}\n`, 'txt', 'text/plain', `${baseName}.txt`)
+
+        return
+    }
+
+    const channel = configStore.channels[configStore.i]
+    const channelId = String(channel?.id ?? 1)
+
+    const programmes = grouped
+        .map(
+            (entry) =>
+                `    <programme start="${entry.start.format('YYYYMMDDHHmmss')} ${entry.start.format('ZZ')}"` +
+                ` stop="${entry.stop.format('YYYYMMDDHHmmss')} ${entry.stop.format('ZZ')}" channel="${xmlEscape(channelId)}">\n` +
+                `        <title>${xmlEscape(entry.title)}</title>\n` +
+                `    </programme>`,
+        )
+        .join('\n')
+
+    const xml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        '<!DOCTYPE tv SYSTEM "xmltv.dtd">\n' +
+        '<tv generator-info-name="ffplayout">\n' +
+        `    <channel id="${xmlEscape(channelId)}">\n` +
+        `        <display-name>${xmlEscape(channel?.name ?? 'Channel')}</display-name>\n` +
+        '    </channel>\n' +
+        `${programmes}\n` +
+        '</tv>\n'
+
+    downloadTextFile(xml, 'xml', 'application/xml', `${baseName}.xml`)
 }
 
 async function savePlaylist(save: boolean) {
@@ -620,7 +845,18 @@ async function deletePlaylist(del: boolean) {
 <template>
     <div class="flex flex-col h-[calc(100vh-52px)]">
         <PlayerControl />
-        <div class="flex justify-end p-1 shrink-0">
+        <div class="flex justify-between p-1 shrink-0">
+            <div class="h-8 flex">
+                <button
+                    v-if="['playlist', 'rundown'].includes(configStore.playout.processing.mode) && width > 739"
+                    class="btn btn-sm"
+                    :class="showMediaDrawer ? 'btn-primary' : 'btn-ghost'"
+                    :title="t('player.mediaBrowser')"
+                    @click="toggleMediaDrawer"
+                >
+                    <i class="bi-layout-sidebar-inset" />
+                </button>
+            </div>
             <div class="h-8 flex">
                 <div class="text-warning flex-none flex justify-end p-2">
                     <div
@@ -658,19 +894,25 @@ async function deletePlaylist(del: boolean) {
                 class="border border-base-content/30 rounded-sm shadow"
             >
                 <Pane
-                    v-if="width > 739"
+                    v-if="width > 739 && showMediaDrawer"
                     class="relative h-full bg-base-300! rounded-s"
-                    min-size="0"
-                    max-size="80"
-                    size="20"
+                    min-size="10"
+                    max-size="60"
+                    size="30"
                 >
-                    <MediaBrowser :preview="previewBrowserFile" />
+                    <MediaBrowser :preview="previewBrowserFile" closable @close="toggleMediaDrawer" />
                 </Pane>
                 <pane v-if="configStore.playout.processing.mode === 'playlist'">
                     <PlaylistTable ref="playlistTable" :edit-item="editPlaylistItem" :preview="setPreviewData" />
                 </pane>
                 <pane v-else>
-                    <RundownTable :edit-item="editRundownItem" :preview="setPreviewData" />
+                    <RundownTable
+                        :edit-item="editRundownItem"
+                        :preview="setPreviewData"
+                        :search="rundownSearch"
+                        :color-filter="rundownColorFilter"
+                        :follow="rundownFollow"
+                    />
                 </pane>
             </Splitpanes>
             <div v-else class="h-full border border-b-2 border-base-content/30 rounded-sm shadow">
@@ -678,44 +920,98 @@ async function deletePlaylist(del: boolean) {
             </div>
         </div>
 
-        <div v-if="configStore.playout.processing.mode === 'rundown'" class="h-16 join flex justify-end p-3">
-            <div class="dropdown dropdown-top dropdown-end">
-                <button tabindex="0" class="btn btn-sm btn-primary join-item" :title="t('player.save')">
-                    <i class="bi-download" />
-                </button>
-                <ul
-                    tabindex="0"
-                    class="dropdown-content menu z-10 w-36 bg-base-100 rounded-box border border-base-content/20 p-2 shadow"
+        <div
+            v-if="configStore.playout.processing.mode === 'rundown'"
+            class="h-16 flex items-center justify-between gap-2 p-3"
+        >
+            <div class="flex items-center gap-2 min-w-0">
+                <input
+                    v-model="rundownSearch"
+                    type="search"
+                    class="input input-sm w-44 @md:w-64"
+                    :placeholder="t('player.search')"
+                />
+                <select
+                    :value="rundownColorFilter"
+                    class="select select-sm w-36"
+                    @change="rundownColorFilter = selectValue($event)"
                 >
-                    <li>
-                        <button @click="downloadRundownPlaylist('m3u')">M3U</button>
-                    </li>
-                    <li>
-                        <button @click="downloadRundownPlaylist('json')">JSON</button>
-                    </li>
-                </ul>
+                    <option value="">{{ t('player.noColorFilter') }}</option>
+                    <option v-for="color in rundownColors" :key="color" :value="color">
+                        {{ t(`player.color${color.charAt(0).toUpperCase()}${color.slice(1)}`) }}
+                    </option>
+                </select>
+                <button
+                    class="btn btn-sm"
+                    :class="rundownFollow ? 'btn-primary' : 'btn-ghost'"
+                    :title="t('player.followLive')"
+                    @click="rundownFollow = !rundownFollow"
+                >
+                    <i class="bi-crosshair" />
+                </button>
             </div>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.import')"
-                @click="showImportModal = true"
-            >
-                <i class="bi-file-text" />
-            </button>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.remote')"
-                @click="showSourceModal = true"
-            >
-                <i class="bi-file-earmark-plus" />
-            </button>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.reset')"
-                @click="rundownStore.fetchQueue()"
-            >
-                <i class="bi-arrow-counterclockwise" />
-            </button>
+            <div class="join flex shrink-0">
+                <div class="dropdown dropdown-top dropdown-end">
+                    <button tabindex="0" class="btn btn-sm btn-primary join-item" :title="t('player.epg')">
+                        <i class="bi-calendar-week" />
+                    </button>
+                    <ul
+                        tabindex="0"
+                        class="dropdown-content menu z-10 w-36 bg-base-100 rounded-box border border-base-content/20 p-2 shadow"
+                    >
+                        <li>
+                            <button @click="downloadEpg('xml')">XMLTV</button>
+                        </li>
+                        <li>
+                            <button @click="downloadEpg('txt')">TXT</button>
+                        </li>
+                    </ul>
+                </div>
+                <div class="dropdown dropdown-top dropdown-end">
+                    <button tabindex="0" class="btn btn-sm btn-primary join-item" :title="t('player.save')">
+                        <i class="bi-download" />
+                    </button>
+                    <ul
+                        tabindex="0"
+                        class="dropdown-content menu z-10 w-36 bg-base-100 rounded-box border border-base-content/20 p-2 shadow"
+                    >
+                        <li>
+                            <button @click="downloadRundownPlaylist('m3u')">M3U</button>
+                        </li>
+                        <li>
+                            <button @click="downloadRundownPlaylist('json')">JSON</button>
+                        </li>
+                    </ul>
+                </div>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.import')"
+                    @click="showImportModal = true"
+                >
+                    <i class="bi-file-text" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.remote')"
+                    @click="showSourceModal = true"
+                >
+                    <i class="bi-file-earmark-plus" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.reset')"
+                    @click="rundownStore.fetchQueue()"
+                >
+                    <i class="bi-arrow-counterclockwise" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.clearRundown')"
+                    @click="clearRundown()"
+                >
+                    <i class="bi-trash" />
+                </button>
+            </div>
         </div>
 
         <div v-if="configStore.playout.processing.mode === 'playlist'" class="h-16 join flex justify-end p-3">
@@ -765,6 +1061,22 @@ async function deletePlaylist(del: boolean) {
             >
                 <i class="bi-download" />
             </button>
+            <div class="dropdown dropdown-top dropdown-end">
+                <button tabindex="0" class="btn btn-sm btn-primary join-item" :title="t('player.epg')">
+                    <i class="bi-calendar-week" />
+                </button>
+                <ul
+                    tabindex="0"
+                    class="dropdown-content menu z-10 w-36 bg-base-100 rounded-box border border-base-content/20 p-2 shadow"
+                >
+                    <li>
+                        <button @click="downloadEpg('xml')">XMLTV</button>
+                    </li>
+                    <li>
+                        <button @click="downloadEpg('txt')">TXT</button>
+                    </li>
+                </ul>
+            </div>
             <button
                 class="btn btn-sm btn-primary join-item"
                 :title="t('player.deletePlaylist')"
@@ -905,6 +1217,48 @@ async function deletePlaylist(del: boolean) {
                                     {{ t('player.ad') }}
                                 </label>
                             </fieldset>
+
+                            <!-- ── Rundown-only operator fields ── -->
+                            <template v-if="configStore.playout.processing.mode === 'rundown'">
+                                <fieldset class="fieldset">
+                                    <legend class="fieldset-legend">{{ t('player.customFilter') }}</legend>
+                                    <input
+                                        v-model="newSource.custom_filter"
+                                        type="text"
+                                        class="input input-sm w-full"
+                                        :placeholder="t('player.customFilterPlaceholder')"
+                                    />
+                                </fieldset>
+                                <fieldset class="fieldset">
+                                    <legend class="fieldset-legend">{{ t('player.note') }}</legend>
+                                    <textarea
+                                        v-model="newSource.note"
+                                        rows="2"
+                                        class="textarea textarea-sm w-full"
+                                        :placeholder="t('player.notePlaceholder')"
+                                    />
+                                </fieldset>
+                                <fieldset class="fieldset">
+                                    <legend class="fieldset-legend">{{ t('player.colorLabel') }}</legend>
+                                    <div class="flex items-center gap-2">
+                                        <i
+                                            v-if="newSource.color"
+                                            class="bi-circle-fill shrink-0"
+                                            :class="rundownColorClass(newSource.color)"
+                                        />
+                                        <select
+                                            :value="newSource.color ?? ''"
+                                            class="select select-sm w-full"
+                                            @change="newSource.color = selectValue($event)"
+                                        >
+                                            <option value="">{{ t('player.noColor') }}</option>
+                                            <option v-for="color in rundownColors" :key="color" :value="color">
+                                                {{ t(`player.color${color.charAt(0).toUpperCase()}${color.slice(1)}`) }}
+                                            </option>
+                                        </select>
+                                    </div>
+                                </fieldset>
+                            </template>
 
                             <template v-if="configStore.playout.processing.mode !== 'rundown'">
                                 <hr class="h-px my-1 bg-base-content/20 border-0" />

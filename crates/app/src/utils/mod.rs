@@ -15,6 +15,7 @@ pub mod args_parse;
 pub mod channels;
 pub mod config;
 pub mod control;
+pub mod epg;
 pub mod errors;
 pub mod generator;
 pub mod logging;
@@ -27,7 +28,6 @@ pub mod program;
 pub mod setup;
 pub mod system;
 pub mod task_runner;
-pub mod text;
 pub mod time_machine;
 
 use crate::{

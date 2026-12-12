@@ -51,7 +51,7 @@ Manage persistent manual layers, text, the program logo, source quality and anim
 
 ### **[Playlist Graphics](playlist_graphics.md)**
 
-Schedule graphics with positioning, fades and repetitions per clip.
+Schedule graphics with positioning, fades and source repetitions per clip.
 
 ### **[Animated Logos](animated_logos.md)**
 

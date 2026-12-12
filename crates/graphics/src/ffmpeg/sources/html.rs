@@ -17,7 +17,7 @@ use arc_swap::ArcSwapOption;
 use url::Url;
 
 use crate::{
-    ffmpeg::cef::{CefBrowser, CefPaint},
+    ffmpeg::cef::{CefBrowser, CefPaint, frame_rate},
     preparation::{Cancellation, MediaTask, PreparationService, PreparationWeak, ResourceBudget},
     surface::{ColorEncoding, Resource, ResourceKey, SurfaceDescriptor},
 };
@@ -46,6 +46,30 @@ const FRAME_WAIT: Duration = Duration::from_millis(100);
 pub enum HtmlTarget<'a> {
     File(&'a Path),
     Url(&'a str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HtmlRenderOptions {
+    pub frame_rate: i32,
+    pub capture_interval: Duration,
+}
+
+impl HtmlRenderOptions {
+    pub fn new(frame_rate: i32, capture_interval: Duration) -> Self {
+        Self {
+            frame_rate: frame_rate.clamp(1, 120),
+            capture_interval,
+        }
+    }
+}
+
+impl Default for HtmlRenderOptions {
+    fn default() -> Self {
+        Self {
+            frame_rate: frame_rate(),
+            capture_interval: FRAME_WAIT,
+        }
+    }
 }
 
 impl HtmlTarget<'_> {
@@ -92,6 +116,7 @@ struct CaptureTarget {
     width: u32,
     height: u32,
     crop: Option<Crop>,
+    capture_interval: Duration,
 }
 
 impl HtmlSource {
@@ -118,6 +143,7 @@ impl HtmlSource {
             width: target.width,
             height: target.height,
             crop: target.crop,
+            capture_interval: target.capture_interval,
         };
         let task = service.spawn_media(move |stop| {
             if catch_unwind(AssertUnwindSafe(|| {
@@ -203,6 +229,14 @@ impl HtmlSource {
         }
     }
 
+    /// Reload the page without retiming the layer or replacing the source.
+    pub(in crate::ffmpeg) fn reload(&self) {
+        self.shared.failed.store(false, Ordering::Release);
+        self.shared.stall_reported.store(false, Ordering::Release);
+        self.browser.reload();
+        self.task.wake();
+    }
+
     pub(in crate::ffmpeg) fn stop(&self) {
         self.shared.inactive.store(true, Ordering::Release);
         self.task.cancel();
@@ -221,6 +255,7 @@ struct CaptureContext {
     width: u32,
     height: u32,
     crop: Option<Crop>,
+    capture_interval: Duration,
 }
 
 fn run_capture_loop(context: CaptureContext, stop: Cancellation) {
@@ -231,6 +266,7 @@ fn run_capture_loop(context: CaptureContext, stop: Cancellation) {
         width,
         height,
         crop,
+        capture_interval,
     } = context;
     log::info!("HTML graphic CEF capture worker started");
     let mut first_frame = true;
@@ -239,7 +275,7 @@ fn run_capture_loop(context: CaptureContext, stop: Cancellation) {
     while !stop.is_cancelled() {
         if shared.inactive.load(Ordering::Acquire) {
             loop {
-                thread::park_timeout(FRAME_WAIT);
+                thread::park_timeout(capture_interval);
                 if stop.is_cancelled() || !shared.inactive.load(Ordering::Acquire) {
                     break;
                 }
@@ -250,7 +286,7 @@ fn run_capture_loop(context: CaptureContext, stop: Cancellation) {
             continue;
         }
 
-        let Some(paint) = browser.wait_for_paint(FRAME_WAIT) else {
+        let Some(paint) = browser.wait_for_paint(capture_interval) else {
             continue;
         };
 
@@ -326,10 +362,6 @@ fn paint_frame(
     })
 }
 
-fn paint_asset(paint: &CefPaint, budget: Option<&ResourceBudget>) -> Result<PreparedFrame> {
-    paint_frame(paint, budget, paint.width, paint.height, None)
-}
-
 fn validate_geometry(width: u32, height: u32, crop: Option<Crop>) -> Result<()> {
     ensure!(
         width >= 2
@@ -367,12 +399,14 @@ impl CpuScene {
     /// capture worker. The browser is shared by the source and terminates with it.
     /// An optional crop selects a region of the rendered viewport; the layer
     /// shows exactly that region at its native pixel size.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_html(
         &mut self,
         key: ResourceKey,
         target: HtmlTarget<'_>,
         size: Option<(u32, u32)>,
         crop: Option<Crop>,
+        options: HtmlRenderOptions,
         _browser: Option<&Path>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Arc<Resource>> {
@@ -385,11 +419,11 @@ impl CpuScene {
         if _browser.is_some() {
             log::warn!("FFP_HTML_BROWSER is ignored by the CEF HTML graphics backend");
         }
-        let browser = CefBrowser::new(&url, width, height)?;
+        let browser = CefBrowser::new(&url, width, height, options.frame_rate)?;
         let first_paint = browser
             .wait_for_paint(PREPARE_TIMEOUT)
             .context("waiting for the first CEF paint")?;
-        let asset = paint_asset(&first_paint, self.budget.as_ref())?;
+        let asset = paint_frame(&first_paint, self.budget.as_ref(), width, height, crop)?;
         let poster = asset.surface.clone();
         let Some(service) = self.preparation.as_ref().and_then(PreparationWeak::upgrade) else {
             // Without a channel service there is no worker slot; publish the
@@ -409,6 +443,7 @@ impl CpuScene {
                 width,
                 height,
                 crop,
+                capture_interval: options.capture_interval,
             },
             &service,
         )?;
@@ -439,6 +474,14 @@ mod tests {
     }
 
     #[test]
+    fn html_render_options_are_bounded() {
+        let options = HtmlRenderOptions::new(500, Duration::from_millis(50));
+
+        assert_eq!(options.frame_rate, 120);
+        assert_eq!(options.capture_interval, Duration::from_millis(50));
+    }
+
+    #[test]
     fn html_sizes_and_targets_are_validated_before_any_browser_is_launched() {
         let mut cpu = CpuScene::new(1, 1024 * 1024);
         let file = storage().join("html_test_page.html");
@@ -449,6 +492,7 @@ mod tests {
                     HtmlTarget::File(&file),
                     size,
                     None,
+                    HtmlRenderOptions::default(),
                     None,
                     || false,
                 )
@@ -461,6 +505,7 @@ mod tests {
                 HtmlTarget::Url("ftp://example.invalid/overlay.html"),
                 Some((8, 8)),
                 None,
+                HtmlRenderOptions::default(),
                 None,
                 || false,
             )
@@ -498,6 +543,7 @@ mod tests {
             HtmlTarget::File(&storage().join("html_test_page.html")),
             Some((64, 32)),
             None,
+            HtmlRenderOptions::default(),
             None,
             || false,
         ) else {

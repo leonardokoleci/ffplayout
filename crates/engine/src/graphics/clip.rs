@@ -183,6 +183,12 @@ impl ClipGraphics {
         }
     }
 
+    pub(crate) fn reload_live_sources(&self) {
+        if let Some(prepared) = self.prepared.get() {
+            prepared.renderer.reload_streams();
+        }
+    }
+
     pub(crate) fn frame_at(&self, elapsed_us: i64) -> Option<ClipSceneFrame> {
         let prepared = self.prepared.get()?;
         let position_us = self.position_us.checked_add(elapsed_us)?;
@@ -245,7 +251,7 @@ impl ClipSceneFrame {
 
     pub(crate) fn blend(&self, target: &mut frame::Video) {
         let resolution = (target.width(), target.height());
-        let report = if self.frozen.matches_canvas(resolution) {
+        let report = if self.frozen.matches_canvas(resolution) && !self.frozen.needs_scaling() {
             self.frozen.blend(target, ColorEncoding::Bt601Limited)
         } else {
             self.blend_scaled(target, resolution)
@@ -291,7 +297,7 @@ impl ClipSceneFrame {
 pub(crate) mod tests {
     use ff_graphics::{
         bitmap::StraightRgbaBitmap,
-        playback::Transition,
+        playback::{AnimationPreset, AnimationSpec, AnimationTrack, Easing, Transition},
         playlist::{Action, Event, Limits},
         scene::{LayerId, LayerSpec},
         surface::ResourceKey,
@@ -323,6 +329,7 @@ pub(crate) mod tests {
                             resource: key,
                             z: 0,
                             scope: Scope::default(),
+                            clip: None,
                             canvas,
                             position: (2, 2),
                             opacity: 0.5,
@@ -345,6 +352,94 @@ pub(crate) mod tests {
         .unwrap();
 
         ClipGraphics::new(renderer, schedule)
+    }
+
+    fn animated_fixture(preset: AnimationPreset) -> ClipGraphics {
+        let mut renderer = CpuScene::new(1, 64 * 1024);
+        let key = ResourceKey { id: 1, revision: 1 };
+        let resource = renderer
+            .prepare_bitmap(
+                key,
+                &StraightRgbaBitmap {
+                    width: 8,
+                    height: 4,
+                    pixels: [255, 255, 255, 180].repeat(32),
+                },
+            )
+            .unwrap();
+        let schedule = ClipSchedule::compile(
+            400_000,
+            &[Event {
+                at_us: 0,
+                action: Action::Take {
+                    layer: LayerSpec {
+                        id: LayerId(1),
+                        resource: key,
+                        z: 0,
+                        scope: Scope::default(),
+                        clip: None,
+                        canvas: (32, 16),
+                        position: (2, 2),
+                        opacity: 1.0,
+                    },
+                    transition: Transition::default(),
+                },
+            }],
+            &[resource],
+            Limits::default(),
+        )
+        .unwrap()
+        .with_animation(
+            LayerId(1),
+            AnimationTrack {
+                in_animation: AnimationSpec {
+                    preset,
+                    duration_us: 400_000,
+                    easing: Easing::Linear,
+                    distance: 60,
+                },
+                ..Default::default()
+            },
+        );
+
+        ClipGraphics::new(renderer, schedule)
+    }
+
+    fn black_target() -> frame::Video {
+        let mut target = frame::Video::new(ffmpeg_next::format::Pixel::YUV420P, 32, 16);
+        target.data_mut(0).fill(16);
+        target.data_mut(1).fill(128);
+        target.data_mut(2).fill(128);
+
+        target
+    }
+
+    fn lit_pixels(frame: &frame::Video) -> usize {
+        let width = frame.width() as usize;
+        let stride = frame.stride(0);
+        let data = frame.data(0);
+
+        (0..frame.height() as usize)
+            .map(|y| {
+                data[y * stride..y * stride + width]
+                    .iter()
+                    .filter(|&&value| value > 16)
+                    .count()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn clip_blend_applies_animation_scale_at_native_canvas() {
+        let fade = animated_fixture(AnimationPreset::Fade);
+        let zoom = animated_fixture(AnimationPreset::ZoomIn);
+        let mut faded_target = black_target();
+        let mut zoomed_target = black_target();
+
+        fade.frame_at(100_000).unwrap().blend(&mut faded_target);
+        zoom.frame_at(100_000).unwrap().blend(&mut zoomed_target);
+
+        assert!(lit_pixels(&zoomed_target) < lit_pixels(&faded_target) / 2);
     }
 
     #[test]
@@ -375,8 +470,10 @@ pub(crate) mod tests {
     #[test]
     fn publishing_a_stream_keeps_its_worker_until_playback_ends_but_queued_pixels_survive() {
         use ff_graphics::{
-            ffmpeg::sources::animation::AnimationOptions, playback::Repeat,
-            preparation::PreparationService, source::Completion,
+            ffmpeg::sources::{animation::AnimationOptions, preparation::ScaleFilter},
+            playback::Repeat,
+            preparation::PreparationService,
+            source::Completion,
         };
         use std::{
             path::Path,
@@ -390,7 +487,7 @@ pub(crate) mod tests {
                 &Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../tests_assets/storage/media_images/animated-logo-video.mkv"),
                 AnimationOptions {
-                    high_quality: true,
+                    filter: ScaleFilter::Bilinear,
                     size: Some((16, 16)),
                     crop: None,
                     repeat: Repeat::Forever,
@@ -409,6 +506,7 @@ pub(crate) mod tests {
                         resource: resource.key,
                         z: 0,
                         scope: Scope::default(),
+                        clip: None,
                         canvas: (32, 32),
                         position: (0, 0),
                         opacity: 1.0,
@@ -459,8 +557,10 @@ pub(crate) mod tests {
     #[test]
     fn a_scheduled_stream_prepares_before_the_first_take_without_publishing_graphics() {
         use ff_graphics::{
-            ffmpeg::sources::animation::AnimationOptions, playback::Repeat,
-            preparation::PreparationService, source::Completion,
+            ffmpeg::sources::{animation::AnimationOptions, preparation::ScaleFilter},
+            playback::Repeat,
+            preparation::PreparationService,
+            source::Completion,
         };
         use std::{
             path::Path,
@@ -474,7 +574,7 @@ pub(crate) mod tests {
                 &Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../tests_assets/storage/media_images/animated-logo-video.mkv"),
                 AnimationOptions {
-                    high_quality: true,
+                    filter: ScaleFilter::Bilinear,
                     size: Some((16, 16)),
                     crop: None,
                     repeat: Repeat::Forever,
@@ -494,6 +594,7 @@ pub(crate) mod tests {
                         resource: resource.key,
                         z: 0,
                         scope: Scope::default(),
+                        clip: None,
                         canvas: (32, 32),
                         position: (0, 0),
                         opacity: 1.0,

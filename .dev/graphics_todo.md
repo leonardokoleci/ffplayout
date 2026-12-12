@@ -38,8 +38,8 @@ preview and program-pixel dragging are available in both the playlist and manual
 editors. The browser preview does not simulate final video/color/timing. See
 [Graphics control](../docs/graphics_control.md) for limits and recovery semantics.
 Manual layer settings and requested playback/visibility state now persist per channel,
-with DaisyUI collapse editors and background restoration. Reusable templates and
-exact render-backed previews remain open. The shared placement canvas supports
+with DaisyUI collapse editors and background restoration. Whole-layer templates are
+implemented; exact render-backed previews remain open. The shared placement canvas supports
 checkerboard transparency, program-pixel dragging, proportional corner resizing,
 fit-to-canvas and center snapping with alignment guides. Tiny graphics use an
 expanded dashed drag area with only the bottom-right resize handle; numeric sizing remains
@@ -81,8 +81,9 @@ typed engine playback options. Ready logo/text/clip snapshots now share one
 ordered layer handoff and composition dispatch. Native logo/text activation,
 replacement and resource states now use `SceneController`. CPU plane/color descriptors and bounded native preparation are implemented;
 general backend negotiation and new asset renderers remain separate work.
-GPU, Servo and templates are not implemented. Manual HTTP/frontend controls are
-implemented in the application adapter; see Phase 8.
+GPU and Servo are not implemented. Manually saved whole-layer templates now load
+through the application adapter. Manual HTTP/frontend controls are implemented in
+the application adapter; see Phase 8.
 
 ---
 
@@ -148,8 +149,8 @@ unless qualified as an engine/application/benchmark path.
    with animated graphics, live ingest and repeated replacements (Phase 10).
 3. Generalized anchors, normalized/relative placement and explicit fit/aspect
    policies (Phase 2). The implemented browser Fit button is not this layout model.
-4. Exact renderer-backed preview and reusable templates with editable text/image
-   groups (Phases 7/8); the current preview is a browser placement aid.
+4. Exact renderer-backed preview (Phase 7). Layer-set templates are implemented;
+   the current preview is still a browser placement aid.
 5. SVG/shapes and slide/scale/easing/crossfade transitions as independent features
    (Phases 5/6), followed by broader source/backend contracts.
 
@@ -170,8 +171,8 @@ manual controls, persistence and placement editing are no longer pending work.
   the first play; `Forever` means unbounded repeats. Finite source completion
   explicitly selects hide or hold-last. Existing animated-logo configuration still
   loops forever; finite repeats are an internal capability, not a new UI setting.
-- [x] Static layer entrance/hold/exit, separate durations, indefinite hold, finite
-  or infinite fade cycles, stop from current opacity, and immediate clear.
+- [x] Static layer entrance/hold/exit, separate durations, indefinite hold or
+  finite automatic fade-out, stop from current opacity, and immediate clear.
 - [x] Increasing preparation revisions reject stale results after replacement,
   release or clear-all. A program-clock rewind clears the current epoch and
   rejects queued old-epoch commands. No new decoding/preparation workers are added.
@@ -290,7 +291,7 @@ renderer or source crossfade is implied.
 - [x] Test GIF timing, multiple playout FPS, retakes, finite completion, local video,
   cancellation, partial budget failure, scaled composition and playlist JSON.
 
-- [x] Compare overlapping variable-delay animation/fade cycles at 24/25/30/50/60 FPS
+- [x] Compare overlapping variable-delay animation/visibility presentations at 24/25/30/50/60 FPS
   and repeat streamed take/stop/clear/live-suppression lifecycles with complete
   reservation release. Add a paced release load/soak benchmark with zero-layer
   baseline, 1080p/4K canvases, CPU/RSS, latency and Rust allocation measurements.
@@ -644,7 +645,7 @@ Logo configuration adapter → Graphics layer
 - [x] Document/test the initial PNG, variable-duration GIF, alpha qtrle video and opaque FFV1 scope. APNG, animated WebP and image sequences remain outside the tested scope; see `docs/animated_logos.md`.
 - [x] Preserve source frame durations, including variable durations, and map them to program presentation time rather than advancing one animation frame per video frame.
 - [x] Define internal finite/forever source timing and hide/hold-last completion,
-  independently from layer fade cycles. Existing animated-logo user settings
+  independently from layer visibility presentations. Existing animated-logo user settings
   retain their previous infinite-loop behaviour.
 - [x] Integrate playlist `source_repeat`/`source_end` with cached and streamed assets;
   a clear/take restarts source phase, while fades/visibility preserve the source clock.
@@ -719,10 +720,10 @@ Implement:
   their established fade/scroll adapters rather than applying a second fade.
 - [ ] Translation and slide animations.
 - [ ] Scale animation.
-- [x] Configurable fade-in/hold/fade-out and repeat-pause durations through internal transitions and optional playlist JSON; future slide/scale durations follow those features.
+- [x] Configurable fade-in/hold/fade-out durations through internal transitions and optional playlist JSON; future slide/scale durations follow those features.
 - [x] Evaluate current fades with linear easing on program time.
 - [ ] Add selectable nonlinear easing functions for supported transitions.
-- [x] Complete finite fade cycles and source repeats on program time, hide or hold the final source frame explicitly, and bound all clip graphics by occurrence lifetime.
+- [x] Complete finite visibility presentations and source repeats on program time, hide or hold the final source frame explicitly, and bound all clip graphics by occurrence lifetime.
 - [x] Stop from current opacity, clear immediately and replace explicitly via
   clear/take; reject accidental retakes of an already active layer.
 - [ ] Add smooth resource-replacement/crossfade transitions as a separate feature.
@@ -736,13 +737,13 @@ animation_time = current_program_pts - animation_start_pts;
 ### Static graphics and lower-third transition contract
 
 - [x] Support entrance → hold → exit independently from source duration; static
-  pixels can hold indefinitely and finite/forever fade cycles can include pauses.
+  pixels can hold indefinitely. Visibility presentations do not repeat or pause.
 - [x] Internal transitions use separate fade-in/out durations in integer microseconds
   on program time, with linear easing. The playlist adapter translates user-facing
   seconds for playlist and manual HTTP controls. Zero duration gives an immediate take/stop.
 - [x] Support indefinite hold until `Stop`, or finite hold followed automatically
-  by fade-out, all on program time. Fade cycles may repeat a finite number of
-  times or forever only when hold is finite and total cycle duration is positive.
+  by fade-out, all on program time. Source playback may repeat independently
+  through `source_repeat`; transition cycles are not supported.
 - [x] Require ready pixels for activation. Playlist fades keep their scheduled
   program-time anchor: late preparation joins the current phase and expired events
   do not flash or shift the playlist. Prewarm planned entrances when possible;
@@ -886,11 +887,12 @@ Adapt paths and naming to existing project conventions.
   top-left/bottom-right, fit-to-canvas and center snapping with guides. Publish
   combined size/position edits atomically. Check all four locale key sets.
 - [ ] Add exact renderer-backed canvas/video preview.
-- [ ] Add reusable graphic templates (Phase 7).
+- [x] Add reusable graphic templates: pick a subset of layers, save all of them in
+  one template/JSON file, and load the set as a whole-layer replacement (Phase 7).
 - [x] Define internal FIFO submission and equal-time playlist declaration order without coalescing.
 - [x] Require observed revisions for manual HTTP commands; reject intervening changes/preparation completions with conflicts.
 - [x] Define current worker cancellation/join/restart exclusion, clock-epoch reset and clip-occurrence disposal.
-- [x] Persist manual layer settings/names and requested running/visibility state per channel; release runtime resources at stop and restore visible active layers in the background. Hidden/stopped layers prepare lazily; fade/source phase is not persisted. Templates remain separate.
+- [x] Persist manual layer settings/names and requested running/visibility state per channel; release runtime resources at stop and restore visible active layers in the background. Hidden/stopped layers prepare lazily; fade/source phase is not persisted. Whole-layer templates load through the same persisted layer set.
 - [x] Keep current controllers, preparation services, budgets and playlist file containment per channel; controller isolation is tested.
 - [x] Test manual graphics authorization/channel isolation, revision conflicts, failed sources, and scoped administrator-only logo saves through HTTP routes.
 
@@ -971,9 +973,7 @@ compilation before rendering. Empty schedules produce no graphics.
 ### Application integration
 
 - [x] Optional per-item `graphics` events: PNG take/retake, layout/opacity/z update,
-  stop, visibility, clear and clear-all. Separate finite/forever transition cycles.
-- [x] Optional invisible `pause` between transition cycles, with no trailing pause
-  after the final repeat; stop during a gap cancels future repetitions.
+  stop, visibility, clear and clear-all. Each Take has one visibility presentation.
 - [x] Prepare local graphics off the video thread with at most two active background
   jobs and one waiting occurrence per channel. Publish via a nonblocking readiness cell and weak cancellation
   ticket; late results use the current scheduled phase rather than restarting it.

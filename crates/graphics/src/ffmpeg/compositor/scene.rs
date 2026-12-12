@@ -97,8 +97,30 @@ impl CpuScene {
         key: ResourceKey,
         bitmap: &StraightRgbaBitmap,
     ) -> Result<Arc<Resource>> {
+        self.prepare_bitmap_bounded(key, bitmap, 8192)
+    }
+
+    /// Marquee text may exceed the general bitmap width; the CPU compositor
+    /// clips to the program canvas anyway.
+    pub fn prepare_text_bitmap(
+        &mut self,
+        key: ResourceKey,
+        bitmap: &StraightRgbaBitmap,
+    ) -> Result<Arc<Resource>> {
+        self.prepare_bitmap_bounded(key, bitmap, 16384)
+    }
+
+    fn prepare_bitmap_bounded(
+        &mut self,
+        key: ResourceKey,
+        bitmap: &StraightRgbaBitmap,
+        max_width: u32,
+    ) -> Result<Arc<Resource>> {
         ensure!(
-            bitmap.width > 0 && bitmap.height > 0 && bitmap.width <= 8192 && bitmap.height <= 8192,
+            bitmap.width > 0
+                && bitmap.height > 0
+                && bitmap.width <= max_width
+                && bitmap.height <= 8192,
             "bitmap dimensions are unsupported"
         );
         ensure!(
@@ -111,7 +133,7 @@ impl CpuScene {
         );
         let frame = rgba_to_yuva420p(bitmap)?;
 
-        self.prepare_yuva(key, frame, ColorEncoding::Bt601Limited)
+        self.prepare_yuva_bounded(key, frame, ColorEncoding::Bt601Limited, max_width)
     }
 
     /// Accept a prepared decoder/logo result without copying its pixels.
@@ -122,6 +144,16 @@ impl CpuScene {
         frame: frame::Video,
         color: ColorEncoding,
     ) -> Result<Arc<Resource>> {
+        self.prepare_yuva_bounded(key, frame, color, 8192)
+    }
+
+    pub(crate) fn prepare_yuva_bounded(
+        &mut self,
+        key: ResourceKey,
+        frame: frame::Video,
+        color: ColorEncoding,
+        max_width: u32,
+    ) -> Result<Arc<Resource>> {
         ensure!(
             frame.format() == Pixel::YUVA420P,
             "CPU scene requires YUVA420P surfaces"
@@ -129,7 +161,7 @@ impl CpuScene {
         ensure!(
             frame.width() > 0
                 && frame.height() > 0
-                && frame.width() <= 8192
+                && frame.width() <= max_width
                 && frame.height() <= 8192,
             "surface dimensions are unsupported"
         );
@@ -249,7 +281,9 @@ impl CpuScene {
                 let Some(opacity) = layer.presentation.opacity_before_end(program_us, end) else {
                     continue;
                 };
-                opacity * layer.spec.opacity
+                opacity
+                    * layer.presentation.animation_sample(program_us).opacity
+                    * layer.spec.opacity
             } else {
                 evaluated.opacity
             };
@@ -277,7 +311,10 @@ impl CpuScene {
                     surface,
                     x: layer.spec.position.0 & !1,
                     y: layer.spec.position.1 & !1,
+                    offset: evaluated.offset,
+                    scale: evaluated.scale,
                     opacity,
+                    clip: layer.spec.clip,
                 },
             });
         }
@@ -338,6 +375,13 @@ impl CpuScene {
     pub fn suspend_streams(&self) {
         for source in self.surfaces.values() {
             source.suspend();
+        }
+    }
+
+    /// Reload browser-backed surfaces in place, keeping their prepared state.
+    pub fn reload_streams(&self) {
+        for source in self.surfaces.values() {
+            source.reload();
         }
     }
 
@@ -410,6 +454,13 @@ impl FrozenScene {
             .iter()
             .flatten()
             .all(|layer| layer.spec.canvas == canvas)
+    }
+
+    pub fn needs_scaling(&self) -> bool {
+        self.layers
+            .iter()
+            .flatten()
+            .any(|layer| layer.frame.scale != 1.0)
     }
 
     fn supported(&self, layer: &FrozenLayer, target: &frame::Video, color: ColorEncoding) -> bool {
@@ -510,11 +561,8 @@ mod tests {
     }
 
     #[test]
-    fn shortened_clip_fades_explicit_duration_and_partial_repeat_pixels() {
-        use crate::{
-            playback::Repeat,
-            playlist::{Action, Event, Limits},
-        };
+    fn shortened_clip_fades_explicit_duration_and_partial_fade_pixels() {
+        use crate::playlist::{Action, Event, Limits};
         let mut cpu = CpuScene::new(1, 128 * 1024);
         let resource = cpu
             .prepare_bitmap(ResourceKey { id: 1, revision: 1 }, &bitmap([255; 4]))
@@ -535,12 +583,11 @@ mod tests {
                 750_000,
                 Transition {
                     fade_in_us: 100_000,
-                    hold_us: Some(200_000),
                     fade_out_us: 100_000,
-                    pause_us: 200_000,
-                    repeat: Repeat::Forever,
-                },
-                712_500,
+                    ..Default::default()
+                }
+                .within(750_000),
+                700_000,
                 0.5,
             ),
         ] {
@@ -554,6 +601,7 @@ mod tests {
                             resource: resource.key,
                             z: 0,
                             scope: Scope::default(),
+                            clip: None,
                             canvas: (8, 8),
                             position: (0, 0),
                             opacity: 0.8,
@@ -611,6 +659,7 @@ mod tests {
                         resource: resource.key,
                         z: 0,
                         scope: Scope::default(),
+                        clip: None,
                         canvas: (16, 16),
                         position: (0, 0),
                         opacity: 1.0,
@@ -730,6 +779,7 @@ mod tests {
                             resource: resource.key,
                             z: 0,
                             scope: Scope::default(),
+                            clip: None,
                             canvas: (8, 8),
                             position: (2, 2),
                             opacity: 0.6,
@@ -796,6 +846,7 @@ mod tests {
                         resource: key,
                         z: index as i32,
                         scope: Scope::default(),
+                        clip: None,
                         canvas: (8, 8),
                         position: (2, 2),
                         opacity: 0.75,
@@ -885,6 +936,7 @@ mod tests {
                     resource: resource.key,
                     z: 0,
                     scope: Scope::default(),
+                    clip: None,
                     canvas: (8, 8),
                     position: (0, 0),
                     opacity: 1.0,

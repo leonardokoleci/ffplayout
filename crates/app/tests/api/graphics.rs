@@ -133,6 +133,34 @@ async fn manual_graphics_authorization_revision_and_failure_isolation() {
             "POST",
             "/api/graphics/1",
             Some(&user),
+            json!({"revision": 4, "action": "reload", "layer": 1}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            "/api/graphics/1",
+            Some(&user),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    let status: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(status["revision"], 4);
+    assert_eq!(status["layers"][0]["running"], true);
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/graphics/1",
+            Some(&user),
             json!({"revision": 4, "action": "clear_all"}),
         ))
         .await
@@ -172,6 +200,120 @@ async fn manual_graphics_authorization_revision_and_failure_isolation() {
             .1
             .is_empty()
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn graphics_templates_store_every_picked_layer_in_one_document() {
+    let fixture = security_fixture().await;
+    let user = access_token(&fixture.state, 1).await;
+    let body = json!({
+        "name": "Two layer template",
+        "layers": [
+            {"name": "Logo", "settings": {"action": "take", "at": 0, "layer": 1, "source": "logo.png"}, "running": true, "visible": false},
+            {"name": "Page", "settings": {"action": "take", "at": 0, "layer": 2, "source": "https://example.com/overlay.html"}, "running": false, "visible": true}
+        ]
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/graphics/templates",
+            Some(&user),
+            body,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            "/api/graphics/templates",
+            Some(&user),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let templates: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+
+    assert_eq!(templates.as_array().unwrap().len(), 1);
+    assert_eq!(templates[0]["name"], "Two layer template");
+    assert_eq!(templates[0]["layers"].as_array().unwrap().len(), 2);
+    assert_eq!(templates[0]["layers"][0]["name"], "Logo");
+    assert_eq!(templates[0]["layers"][0]["running"], true);
+    assert_eq!(templates[0]["layers"][0]["visible"], false);
+    assert_eq!(
+        templates[0]["layers"][1]["settings"]["source"],
+        "https://example.com/overlay.html"
+    );
+    assert_eq!(templates[0]["layers"][1]["running"], false);
+    assert_eq!(templates[0]["layers"][1]["visible"], true);
+
+    let id = templates[0]["id"].as_i64().unwrap();
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "DELETE",
+            &format!("/api/graphics/templates/{id}"),
+            Some(&user),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let bare = json!({
+        "name": "Bare settings",
+        "layers": [{"action": "take", "at": 0, "source": "logo.png"}]
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/graphics/templates",
+            Some(&user),
+            bare,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            "/api/graphics/templates",
+            Some(&user),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    let templates: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+
+    assert_eq!(templates[0]["layers"][0]["settings"]["source"], "logo.png");
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/graphics/templates",
+            Some(&user),
+            json!({"name": "Empty", "layers": []}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

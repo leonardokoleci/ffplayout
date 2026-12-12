@@ -1,8 +1,22 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ref, watch } from 'vue'
+import { browserInitialPath } from '../browserPath.ts'
 import { usePlaylistGraphicsValidation } from '../playlistGraphicsValidation.ts'
-import { newGraphicEvent, readGraphicEvents, validateGraphicEvents, type GraphicEvent } from '../playlistGraphics.ts'
+import {
+    clampGraphicCrop,
+    cropForAspect,
+    fullGraphicCrop,
+    graphicCropDragScale,
+    graphicCropFromHandle,
+    graphicSourceIsHtml,
+    graphicSourceIsVideo,
+    graphicSourceKind,
+    newGraphicEvent,
+    readGraphicEvents,
+    validateGraphicEvents,
+    type GraphicEvent,
+} from '../playlistGraphics.ts'
 
 const take = (at = 0, fields: Partial<GraphicEvent> = {}): GraphicEvent => ({
     ...newGraphicEvent('take', at, 1),
@@ -31,18 +45,64 @@ test('optional graphics and unknown fields survive the form adapter without muta
     }
 })
 
-test('fade cycles include only the gaps between presentations and free the layer at the exact end', () => {
-    // Two cycles of .5+4+.5 seconds with one ten-second gap finish at 20 seconds.
-    const first = take(0, { fade_in: 0.5, hold: 4, fade_out: 0.5, pause: 10, repeat: 2 })
-    assert.deepEqual(codes([first, take(20)]), [])
-    assert.ok(codes([first, take(19.999)]).includes('activeLayer'))
+test('graphic crops stay even-sized and inside their source', () => {
+    assert.deepEqual(clampGraphicCrop([7, 9, 101, 99], [800, 600]), [7, 9, 102, 100])
+    assert.deepEqual(clampGraphicCrop([790, 590, 100, 100], [800, 600]), [700, 500, 100, 100])
+    assert.deepEqual(fullGraphicCrop([1921, 1081]), [0, 0, 1920, 1080])
+})
+
+test('plain crops keep the placed aspect ratio when the layer size changes', () => {
+    assert.deepEqual(cropForAspect([100, 100, 200, 100], [2, 1], [800, 600]), [100, 100, 200, 100])
+    assert.deepEqual(cropForAspect([100, 100, 200, 100], [1, 1], [800, 600]), [129, 79, 142, 142])
+    assert.deepEqual(cropForAspect([100, 100, 200, 100], [4, 1], [400, 100]), [59, 15, 282, 70])
+})
+
+test('canvas crop drag scale tracks the displayed crop size', () => {
+    assert.deepEqual(graphicCropDragScale([100, 100, 800, 600], [800, 600]), [1, 1])
+    assert.deepEqual(graphicCropDragScale([100, 100, 800, 600], [1600, 900]), [0.5, 600 / 900])
+    assert.deepEqual(graphicCropDragScale([100, 100, 800, 600], [0, 0]), [1, 1])
+})
+
+test('crop handles resize from every edge and corner', () => {
+    const crop: [number, number, number, number] = [100, 100, 200, 100]
+    const scale: [number, number] = [1, 1]
+    const source: [number, number] = [400, 300]
+    assert.deepEqual(graphicCropFromHandle(crop, [10, 0], scale, source, 'resize-r'), [100, 100, 210, 100])
+    assert.deepEqual(graphicCropFromHandle(crop, [-10, 0], scale, source, 'resize-l'), [90, 100, 210, 100])
+    assert.deepEqual(graphicCropFromHandle(crop, [0, -10], scale, source, 'resize-t'), [100, 90, 200, 110])
+    assert.deepEqual(graphicCropFromHandle(crop, [0, 10], scale, source, 'resize-b'), [100, 100, 200, 110])
+    assert.deepEqual(graphicCropFromHandle(crop, [-10, -10], scale, source, 'resize-tl'), [90, 90, 210, 110])
+    assert.deepEqual(graphicCropFromHandle(crop, [10, -10], scale, source, 'resize-tr'), [100, 90, 210, 110])
+    assert.deepEqual(graphicCropFromHandle(crop, [-10, 10], scale, source, 'resize-bl'), [90, 100, 210, 110])
+    assert.deepEqual(graphicCropFromHandle(crop, [10, 10], scale, source, 'resize-br'), [100, 100, 210, 110])
+    assert.deepEqual(graphicCropFromHandle(crop, [-200, 0], scale, source, 'resize-l'), [0, 100, 400, 100])
+})
+
+test('aspect-locked crop handles resize without changing the placed aspect', () => {
+    const crop: [number, number, number, number] = [100, 100, 200, 100]
+    const aspect: [number, number] = [2, 1]
+    const source: [number, number] = [400, 300]
+    assert.deepEqual(graphicCropFromHandle(crop, [44, 0], [1, 1], source, 'resize-r', aspect), [100, 95, 220, 110])
+    assert.deepEqual(graphicCropFromHandle(crop, [0, 22], [1, 1], source, 'resize-b', aspect), [90, 100, 220, 110])
+    assert.deepEqual(
+        graphicCropFromHandle(crop, [44, 44], [1, 1], source, 'resize-br', aspect),
+        [100, 100, 266, 134],
+    )
+    assert.deepEqual(graphicCropFromHandle(crop, [10, 10], [1, 1], source, 'move', aspect), [110, 110, 200, 100])
+})
+
+test('finite presentations free the layer at their exact end', () => {
+    const first = take(0, { fade_in: 0.5, hold: 4, fade_out: 0.5 })
+    assert.deepEqual(codes([first, take(5)]), [])
+    assert.ok(codes([first, take(4.999)]).includes('activeLayer'))
     // Source completion does not retire an indefinite layer presentation.
     assert.ok(codes([take(0, { source_repeat: 1, source_end: 'hide' }), take(20)]).includes('activeLayer'))
 })
 
-test('Stop in a repeat pause cancels future cycles; an exit cannot be extended by a second Stop', () => {
-    const repeating = take(0, { hold: 1, fade_out: 1, pause: 10, repeat: 'forever' })
-    assert.deepEqual(codes([repeating, { at: 3, action: 'stop', layer: 1 }, take(3)]), [])
+test('Stop ends a finite presentation and cannot be extended by a second Stop', () => {
+    const held = take(0, { hold: 1, fade_out: 1 })
+    assert.deepEqual(codes([held, { at: 0.5, action: 'stop', layer: 1 }, take(1.5)]), [])
+    assert.ok(codes([held, { at: 0.5, action: 'stop', layer: 1 }, take(1.499)]).includes('activeLayer'))
     assert.deepEqual(
         codes([
             take(0, { fade_in: 1, fade_out: 2 }),
@@ -62,12 +122,7 @@ test('equal-time Clear/Take preserves declaration order and other inactive-layer
         assert.ok(codes([{ at: 0, action, layer: 9, visible: false }]).includes('unknownLayer'))
 })
 
-test('repeat validation, malformed numbers and microsecond ordering match the playlist contract', () => {
-    for (const repeat of ['forever', 2] as const) {
-        assert.ok(codes([take(0, { repeat })]).includes('repeatHold'))
-        assert.ok(codes([take(0, { repeat, hold: 0 })]).includes('repeatHold'))
-        assert.deepEqual(codes([take(0, { repeat, hold: 0, fade_in: 0.2 })]), [])
-    }
+test('source repeat validation, malformed numbers and microsecond ordering match the playlist contract', () => {
     for (const count of [0, -1, 1.5, NaN, Infinity])
         assert.ok(codes([take(0, { source_repeat: count })]).includes('repeat'))
     assert.ok(codes([take(NaN)]).includes('time'))
@@ -80,7 +135,7 @@ test('repeat validation, malformed numbers and microsecond ordering match the pl
 
 test('bounded event and active-layer counts are enforced', () => {
     assert.ok(codes(Array.from({ length: 257 }, (_, at) => ({ at, action: 'clear_all' }))).includes('eventLimit'))
-    assert.ok(codes(Array.from({ length: 33 }, (_, layer) => take(0, { layer }))).includes('layerLimit'))
+    assert.ok(codes(Array.from({ length: 257 }, (_, layer) => take(0, { layer }))).includes('layerLimit'))
 })
 
 test('shortened clips ignore later layer operations instead of corrupting their timeline', () => {
@@ -141,7 +196,7 @@ test('ignored take semantics do not block edits to a visible graphic, but activa
         take(0),
         take(20, {
             layer: 2,
-            repeat: 'forever',
+            source_repeat: 'forever',
             hold: null,
             source: 'https://example.invalid/overlay.png',
             opacity: 2,
@@ -168,7 +223,7 @@ test('ignored take semantics do not block edits to a visible graphic, but activa
 })
 
 test('ignored events still require valid JSON field types, times and declaration ordering', () => {
-    assert.ok(validateGraphicEvents([take(20, { repeat: 0 })], 10).some((issue) => issue.code === 'repeat'))
+    assert.ok(validateGraphicEvents([take(20, { source_repeat: 0 })], 10).some((issue) => issue.code === 'repeat'))
     assert.ok(
         validateGraphicEvents([take(20, { position: [0x8000_0000, 0] })], 10).some(
             (issue) => issue.code === 'position',
@@ -190,14 +245,13 @@ test('total duration includes both fades and determines retake boundaries', () =
     assert.ok(codes([first, take(9.9)]).includes('activeLayer'))
     assert.ok(codes([take(0, { duration: 10, hold: 8 })]).includes('duration'))
     assert.deepEqual(codes([take(0, { duration: 1, fade_in: 1, fade_out: 1 }), take(1)]), [])
-    assert.deepEqual(codes([take(0, { duration: 2, fade_in: 0.5, fade_out: 0.5, pause: 1, repeat: 2 }), take(5)]), [])
+    assert.deepEqual(codes([take(0, { duration: 2, fade_in: 0.5, fade_out: 0.5 }), take(2)]), [])
     assert.equal(readGraphicEvents([take(0, { duration: '10' as unknown as number })]), undefined)
 })
 
 test('implicit clip duration fits fades before validating a stopped layer retake', () => {
     const events = [take(0, { fade_in: 2, fade_out: 2 }), { at: 0.25, action: 'stop' as const, layer: 1 }, take(0.75)]
     assert.deepEqual(validateGraphicEvents(events, 1), [])
-    assert.ok(validateGraphicEvents([take(0, { repeat: 2 })], 1).some((issue) => issue.code === 'repeatHold'))
 })
 
 test('explicit and legacy durations fit shortened clips before Stop and retake validation', () => {
@@ -212,18 +266,131 @@ test('explicit and legacy durations fit shortened clips before Stop and retake v
     }
 })
 
-test('scaling quality defaults to high, round-trips Standard and rejects invalid wire values', () => {
-    assert.equal(newGraphicEvent('take').high_quality, true)
-    const standard = [take(0, { high_quality: false })]
-    assert.equal(readGraphicEvents(standard)?.[0]?.high_quality, false)
-    assert.deepEqual(codes(standard), [])
-    const legacy = [take()]
-    delete legacy[0]!.high_quality
-    assert.ok(readGraphicEvents(legacy))
+test('scaling filter defaults to bilinear, round-trips every option and rejects invalid wire values', () => {
+    assert.equal(newGraphicEvent('take').scale_filter, 'bilinear')
+    for (const filter of ['fast', 'bicubic', 'lanczos', 'nearest'] as const) {
+        const events = [take(0, { scale_filter: filter })]
+        assert.equal(readGraphicEvents(events)?.[0]?.scale_filter, filter)
+        assert.deepEqual(codes(events), [])
+    }
+
+    const legacy = [take(0, { high_quality: false })]
+    delete legacy[0]!.scale_filter
+    assert.equal(readGraphicEvents(legacy)?.[0]?.high_quality, false)
+    assert.deepEqual(codes(legacy), [])
+
+    for (const invalid of [null, 0, 'sharp', 'Bilinear']) {
+        assert.equal(
+            readGraphicEvents([take(0, { scale_filter: invalid } as unknown as Partial<GraphicEvent>)]),
+            undefined,
+        )
+    }
+
     for (const invalid of [null, 0, 'high']) {
         assert.equal(
             readGraphicEvents([take(0, { high_quality: invalid } as unknown as Partial<GraphicEvent>)]),
             undefined,
         )
     }
+})
+
+test('HTML timing fields round-trip and reject out-of-range values', () => {
+    const created = newGraphicEvent('take')
+    assert.equal(created.html_fps, 60)
+    assert.equal(created.capture_interval_ms, 100)
+    const timed = [take(0, { html_fps: 30, capture_interval_ms: 200 })]
+    assert.equal(readGraphicEvents(timed)?.[0]?.html_fps, 30)
+    assert.equal(readGraphicEvents(timed)?.[0]?.capture_interval_ms, 200)
+    assert.deepEqual(codes(timed), [])
+    assert.ok(readGraphicEvents([take()]))
+    for (const invalid of [null, 0, 121, 30.5, 'high']) {
+        assert.equal(
+            readGraphicEvents([take(0, { html_fps: invalid } as unknown as Partial<GraphicEvent>)]),
+            undefined,
+        )
+    }
+    for (const invalid of [null, 15, 1001, 100.5, 'low']) {
+        assert.equal(
+            readGraphicEvents([take(0, { capture_interval_ms: invalid } as unknown as Partial<GraphicEvent>)]),
+            undefined,
+        )
+    }
+})
+
+test('source classification drives browser, animation and still-image controls', () => {
+    for (const source of [
+        'https://example.invalid/overlay',
+        'http://example.invalid/overlay.html?v=2',
+        'graphics/lower-third.HTM#fragment',
+    ]) {
+        assert.equal(graphicSourceIsHtml(source), true)
+        assert.equal(graphicSourceKind(source), 'browser')
+        assert.equal(graphicSourceIsVideo(source), false)
+    }
+
+    for (const source of ['graphics/loop.gif', 'graphics/watermark.mp4?v=2', 'graphics/clip.MKV']) {
+        assert.equal(graphicSourceKind(source), 'animated')
+        assert.equal(graphicSourceIsVideo(source), !source.toLowerCase().includes('.gif'))
+    }
+
+    for (const source of [undefined, '', 'graphics/logo.png', 'graphics/photo.JPEG', 'graphics/still.webp']) {
+        assert.equal(graphicSourceKind(source), 'image')
+        assert.equal(graphicSourceIsHtml(source), false)
+        assert.equal(graphicSourceIsVideo(source), false)
+    }
+
+    assert.equal(graphicSourceKind('graphics/still.avif'), 'image')
+    assert.equal(graphicSourceKind('graphics/loop.avif', 2), 'animated')
+})
+
+test('graphics file browser opens at the root for URL sources', () => {
+    assert.equal(browserInitialPath('  https://example.invalid/overlay.html?v=2  '), '')
+    assert.equal(browserInitialPath('HTTP://example.invalid/overlay'), '')
+    assert.equal(browserInitialPath('ftp://example.invalid/overlay'), '')
+    assert.equal(browserInitialPath(' C:\\media\\logo.png '), 'C:\\media\\logo.png')
+    assert.equal(browserInitialPath('graphics/lower-third.png'), 'graphics/lower-third.png')
+})
+
+test('graphics animation accepts the runtime presets and easings', () => {
+    const presets = [
+        'none',
+        'fade',
+        'slide_left',
+        'slide_right',
+        'slide_up',
+        'slide_down',
+        'slide_fade_left',
+        'slide_fade_right',
+        'slide_fade_up',
+        'slide_fade_down',
+        'zoom_in',
+        'zoom_out',
+        'pulse',
+        'float',
+        'sway',
+    ] as const
+    const easings = [
+        'linear',
+        'ease_in',
+        'ease_out',
+        'ease_in_out',
+        'ease_in_out_sine',
+        'ease_out_quint',
+        'smooth',
+        'ease_out_back',
+        'ease_out_elastic',
+        'ease_out_bounce',
+    ] as const
+    for (const preset of presets) {
+        for (const easing of easings) {
+            const event = take(0, {
+                animation: { in: { preset, duration: 0.25, easing, distance: 20 } },
+            })
+            assert.deepEqual(codes([event]), [])
+        }
+    }
+    assert.deepEqual(
+        codes([take(0, { animation: { in: { preset: 'bounce' as 'fade', duration: 0 } } })]),
+        ['animation'],
+    )
 })

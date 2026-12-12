@@ -98,6 +98,8 @@ pub(super) fn coordinate<O: FrameOutput>(
                             .audio_pts
                             .max(item.state.audio_pts + item.frame.samples() as i64);
                         timeline.live_audio_source_us = item.state.live_audio_source_us;
+                        playback_control
+                            .update_clip_position(timeline.video_pts, timeline.audio_pts);
                         decoded_audio += item.frame.samples();
                         progressed = true;
                     }
@@ -124,6 +126,8 @@ pub(super) fn coordinate<O: FrameOutput>(
                         timeline.text_pts += 1;
                         timeline.logo_opacity = item.state.logo_opacity;
                         timeline.live_video_source_us = item.state.live_video_source_us;
+                        playback_control
+                            .update_clip_position(timeline.video_pts, timeline.audio_pts);
                         let position_ms = item
                             .frame
                             .pts()
@@ -136,6 +140,8 @@ pub(super) fn coordinate<O: FrameOutput>(
 
                         if !plan.has_audio && !timeline.source_timestamp_mode {
                             synchronize_silence_to_video(cfg, timeline, output, playback_control)?;
+                            playback_control
+                                .update_clip_position(timeline.video_pts, timeline.audio_pts);
                         }
                         progressed = true;
                     }

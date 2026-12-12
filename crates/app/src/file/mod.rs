@@ -32,6 +32,10 @@ pub struct PathObject {
     /// that only need file names (durations default to 0.0).
     #[serde(default = "default_true")]
     pub with_duration: bool,
+    /// Case-insensitive recursive name search below `source`. An empty
+    /// value browses the folder instead of searching.
+    #[serde(default)]
+    pub search: String,
 }
 
 fn default_true() -> bool {
@@ -49,6 +53,7 @@ impl PathObject {
             folders_only: false,
             recursive: false,
             with_duration: true,
+            search: String::new(),
         }
     }
 }

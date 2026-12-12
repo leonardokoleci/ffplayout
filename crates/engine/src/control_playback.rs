@@ -8,6 +8,18 @@ use std::{
 
 use crate::utils::pipeline_queue::PipelineActivity;
 
+#[derive(Debug, Clone, Default)]
+struct PlaybackPosition {
+    active: bool,
+    primed: bool,
+    start_video_pts: i64,
+    start_audio_pts: i64,
+    seek_seconds: f64,
+    fps: f64,
+    sample_rate: f64,
+    position_seconds: f64,
+}
+
 #[derive(Debug, Default)]
 struct NavigationState {
     live_active: bool,
@@ -26,6 +38,7 @@ pub struct PlaybackControl {
     restart: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     navigation: Arc<Mutex<NavigationState>>,
+    position: Arc<Mutex<PlaybackPosition>>,
 }
 
 impl PlaybackControl {
@@ -189,6 +202,115 @@ impl PlaybackControl {
             return false;
         }
         mem::take(&mut state.requested)
+    }
+
+    pub(crate) fn begin_clip_position(
+        &self,
+        start_video_pts: i64,
+        start_audio_pts: i64,
+        seek_seconds: f64,
+        fps: f64,
+        sample_rate: f64,
+    ) {
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        // Keep continuity for looped/internal re-opens of the same scheduled clip.
+        if position.active && !position.primed {
+            return;
+        }
+        let seek_seconds = seek_seconds.max(0.0);
+        *position = PlaybackPosition {
+            active: true,
+            primed: false,
+            start_video_pts,
+            start_audio_pts,
+            seek_seconds,
+            fps: if fps.is_finite() && fps > 0.0 {
+                fps
+            } else {
+                1.0
+            },
+            sample_rate: if sample_rate.is_finite() && sample_rate > 0.0 {
+                sample_rate
+            } else {
+                1.0
+            },
+            // Position reported to status is "seconds played in this clip" (0-based).
+            position_seconds: 0.0,
+        };
+        log::debug!(
+            "clip position begin: start_video_pts={}, start_audio_pts={}, seek={:.3}, fps={:.3}, sample_rate={:.1}",
+            start_video_pts,
+            start_audio_pts,
+            seek_seconds,
+            fps,
+            sample_rate
+        );
+    }
+
+    pub(crate) fn update_clip_position(&self, video_pts: i64, audio_pts: i64) {
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        if !position.active {
+            return;
+        }
+
+        let video_seconds = (video_pts - position.start_video_pts).max(0) as f64 / position.fps;
+        let audio_seconds =
+            (audio_pts - position.start_audio_pts).max(0) as f64 / position.sample_rate;
+        let elapsed = video_seconds.max(audio_seconds);
+        // Report played amount within the current clip, not absolute source position.
+        let next = elapsed.max(0.0);
+        if next.is_finite() && next >= position.position_seconds {
+            if position.position_seconds <= 0.001 || next - position.position_seconds >= 5.0 {
+                log::trace!(
+                    "clip position update: played={:.3}s seek={:.3} video={:.3}s audio={:.3}s vpts={} apts={}",
+                    next,
+                    position.seek_seconds,
+                    video_seconds,
+                    audio_seconds,
+                    video_pts,
+                    audio_pts
+                );
+            }
+            position.position_seconds = next;
+        }
+    }
+
+    pub(crate) fn finish_clip_position(&self, video_pts: i64, audio_pts: i64) {
+        self.update_clip_position(video_pts, audio_pts);
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        log::debug!(
+            "clip position finish: played={:.3}s seek={:.3} vpts={} apts={}",
+            position.position_seconds,
+            position.seek_seconds,
+            video_pts,
+            audio_pts
+        );
+        position.active = false;
+        position.primed = false;
+    }
+
+    /// Current rendered playout position in seconds for the active clip.
+    /// This is based on output timeline progress, not wall-clock schedule.
+    pub fn clip_position_seconds(&self) -> Option<f64> {
+        let position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        (position.active || position.primed).then_some(position.position_seconds.max(0.0))
+    }
+
+    /// Prime position at clip handoff so status does not fall back to wall-clock.
+    pub fn prime_clip_position(&self, seek_seconds: f64) {
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let seek_seconds = seek_seconds.max(0.0);
+        // Mark as primed but not active for reporting; real position starts on first frame.
+        position.active = false;
+        position.primed = true;
+        position.position_seconds = 0.0;
+        position.seek_seconds = seek_seconds;
+        position.start_video_pts = 0;
+        position.start_audio_pts = 0;
+        log::debug!(
+            "clip position prime: seek={:.3} (reported=0.0)",
+            seek_seconds
+        );
     }
 }
 

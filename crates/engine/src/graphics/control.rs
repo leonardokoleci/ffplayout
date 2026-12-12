@@ -100,6 +100,7 @@ impl ProgramScene {
                 resource: key,
                 z: key.id as i32,
                 scope: Scope::default(),
+                clip: None,
                 canvas,
                 position: (0, 0),
                 opacity: 1.0,

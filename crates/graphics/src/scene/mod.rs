@@ -24,6 +24,10 @@ pub struct LayerId(pub u64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scope(pub u64);
 
+/// Program-pixel rectangle a layer may paint into (`x`, `y`, `width`, `height`).
+/// Blending clips to it; `None` lets the layer paint across the whole canvas.
+pub type ClipWindow = (i32, i32, u32, u32);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayerSpec {
     pub id: LayerId,
@@ -34,6 +38,7 @@ pub struct LayerSpec {
     /// Reference-canvas pixels; backends apply their documented chroma alignment.
     pub position: (i32, i32),
     pub opacity: f64,
+    pub clip: Option<ClipWindow>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +58,8 @@ pub struct SceneRevision {
 pub struct EvaluatedLayer<'a> {
     pub layer: &'a Layer,
     pub opacity: f64,
+    pub offset: (f64, f64),
+    pub scale: f64,
 }
 
 impl SceneRevision {
@@ -67,12 +74,19 @@ impl SceneRevision {
             if !layer.visible || layer.spec.scope != scope {
                 return None;
             }
-            let opacity = layer.presentation.opacity(program_us)? * layer.spec.opacity;
+            let sample = layer.presentation.animation_sample(program_us);
+            let opacity =
+                layer.presentation.opacity(program_us)? * sample.opacity * layer.spec.opacity;
 
             (opacity > 0.0).then_some(FrameLayer {
                 id: layer.spec.id,
                 z: layer.spec.z,
-                content: EvaluatedLayer { layer, opacity },
+                content: EvaluatedLayer {
+                    layer,
+                    opacity,
+                    offset: sample.offset,
+                    scale: sample.scale,
+                },
             })
         })
     }

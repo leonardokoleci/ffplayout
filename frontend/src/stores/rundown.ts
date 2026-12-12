@@ -71,7 +71,14 @@ export const useRundown = defineStore('rundown', {
             })
         },
 
-        async addItem(payload: Partial<RundownItem> & { source: string; after_position?: number | null }) {
+        /** Insert an item. The backend payload uses `seek` as the media "in" point. */
+        async addItem(
+            payload: Partial<RundownItem> & {
+                source: string
+                seek?: number
+                after_position?: number | null
+            },
+        ) {
             await authFetch(`/api/rundown/${useConfig().channels[useConfig().i]?.id}/item`, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json;charset=UTF-8', ...useAuth().authHeader },
@@ -81,9 +88,41 @@ export const useRundown = defineStore('rundown', {
             await this.fetchQueue()
         },
 
+        /** Insert several items in one request; the block lands consecutively
+         * after `afterPosition` (-1 prepends, null appends at the end). */
+        async addItems(
+            payloads: Array<Partial<RundownItem> & { source: string; seek?: number }>,
+            afterPosition: number | null,
+        ) {
+            if (!payloads.length) return
+
+            await authFetch(`/api/rundown/${useConfig().channels[useConfig().i]?.id}/items`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json;charset=UTF-8', ...useAuth().authHeader },
+                body: JSON.stringify({ items: payloads, after_position: afterPosition }),
+            })
+
+            await this.fetchQueue()
+        },
+
+        /** Delete several items in one request. */
+        async deleteItems(itemIds: number[]) {
+            if (!itemIds.length) return
+
+            await authFetch(`/api/rundown/${useConfig().channels[useConfig().i]?.id}/items`, {
+                method: 'DELETE',
+                headers: { 'content-type': 'application/json;charset=UTF-8', ...useAuth().authHeader },
+                body: JSON.stringify({ item_ids: itemIds }),
+            })
+
+            await this.fetchQueue()
+        },
+
         async editItem(
             itemId: number,
-            patch: Partial<Pick<RundownItem, 'in' | 'out' | 'title' | 'ad' | 'custom_filter' | 'audio'>>,
+            patch: Partial<
+                Pick<RundownItem, 'in' | 'out' | 'title' | 'ad' | 'custom_filter' | 'audio' | 'note' | 'color'>
+            >,
         ) {
             await authFetch(`/api/rundown/${useConfig().channels[useConfig().i]?.id}/item/${itemId}`, {
                 method: 'PATCH',

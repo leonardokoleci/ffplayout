@@ -2,7 +2,7 @@
 use std::{hint::black_box, sync::Arc, time::Instant};
 
 use ff_graphics::{
-    playback::{Repeat, Transition},
+    playback::Transition,
     playlist::{Action, ClipSchedule, Event, Limits},
     scene::{Command, LayerId, LayerSpec, SceneController, Scope},
     surface::{Alpha, ColorEncoding, PixelLayout, ResourceKey, SurfaceDescriptor, SurfaceStore},
@@ -37,6 +37,7 @@ fn main() {
                         resource: resource.key,
                         z: id as i32,
                         scope: Scope::default(),
+                        clip: None,
                         canvas: (1920, 1080),
                         position: (0, 0),
                         opacity: 0.8,
@@ -45,8 +46,6 @@ fn main() {
                         fade_in_us: 500_000,
                         hold_us: Some(1_000_000),
                         fade_out_us: 500_000,
-                        repeat: Repeat::Forever,
-                        pause_us: 0,
                     },
                 })
                 .unwrap();
@@ -82,6 +81,7 @@ fn main() {
                         resource: resource.key,
                         z: id as i32,
                         scope: Scope::default(),
+                        clip: None,
                         canvas: (1920, 1080),
                         position: (0, 0),
                         opacity: 0.8,
@@ -90,8 +90,6 @@ fn main() {
                         fade_in_us: 500_000,
                         hold_us: Some(1_000_000),
                         fade_out_us: 500_000,
-                        repeat: Repeat::Forever,
-                        pause_us: 0,
                     },
                 },
             })

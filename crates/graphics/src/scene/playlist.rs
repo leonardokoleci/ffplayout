@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    playback::Transition,
+    playback::{AnimationTrack, Transition},
     scene::{Command, LayerId, LayerSpec, SceneController, SceneRevision},
     surface::Resource,
 };
@@ -47,7 +47,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             events: 256,
-            layers: 32,
+            // Matches the event budget: every active layer needs at least one
+            // take event, so layers never bind before events do.
+            layers: 256,
             resources: 64,
             retained_layers: 4096,
         }
@@ -74,6 +76,20 @@ pub struct ScheduledFrame<'a> {
 }
 
 impl ClipSchedule {
+    /// Attach a layer animation after schedule compilation. This keeps animation
+    /// configuration separate from source preparation and event decoding.
+    pub fn with_animation(mut self, layer_id: LayerId, animation: AnimationTrack) -> Self {
+        for boundary in &mut self.boundaries {
+            let scene = &mut boundary.scene;
+            for layer in Arc::make_mut(&mut scene.layers).iter_mut() {
+                if layer.spec.id == layer_id {
+                    layer.presentation = layer.presentation.with_animation(animation);
+                }
+            }
+        }
+        self
+    }
+
     /// Compile once after asynchronous resource preparation. Resource leases must
     /// come from the backend that will compose these scenes. Each resource ID has
     /// one revision in a schedule; use distinct IDs for distinct prepared assets.
@@ -241,11 +257,8 @@ impl ClipSchedule {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
     use super::*;
     use crate::{
-        playback::Repeat,
         scene::Scope,
         surface::{Alpha, ColorEncoding, PixelLayout, ResourceKey, SurfaceDescriptor},
     };
@@ -319,6 +332,7 @@ mod tests {
             resource: resource().key,
             z,
             scope: Scope::default(),
+            clip: None,
             canvas: (1280, 720),
             position: (0, 0),
             opacity: 0.5,
@@ -413,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_preserves_preparation_and_repeated_takes_have_their_own_phase() {
+    fn clear_preserves_preparation_and_takes_have_their_own_phase() {
         let schedule = ClipSchedule::compile(
             100,
             &[
@@ -429,7 +443,6 @@ mod tests {
                     Transition {
                         fade_in_us: 10,
                         hold_us: Some(10),
-                        repeat: Repeat::Count(NonZeroU32::new(2).unwrap()),
                         ..Default::default()
                     },
                 ),
@@ -439,13 +452,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(visible(&schedule, 10), [(1, 0.25)]);
-        assert_eq!(visible(&schedule, 30), [(1, 0.25)]);
-        assert!(visible(&schedule, 45).is_empty());
+        assert_eq!(visible(&schedule, 20), [(1, 0.5)]);
+        assert!(visible(&schedule, 25).is_empty());
         assert_eq!(visible(&schedule, 0), [(1, 0.5)]);
     }
 
     #[test]
-    fn expired_layer_id_can_be_reused_and_forever_ends_with_clip() {
+    fn expired_layer_id_can_be_reused_and_finite_hold_ends_with_clip() {
         let schedule = ClipSchedule::compile(
             100,
             &[
@@ -463,8 +476,7 @@ mod tests {
                     1,
                     0,
                     Transition {
-                        hold_us: Some(10),
-                        repeat: Repeat::Forever,
+                        hold_us: Some(90),
                         ..Default::default()
                     },
                 ),

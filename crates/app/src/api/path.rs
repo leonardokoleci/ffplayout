@@ -38,7 +38,20 @@ pub fn routes() -> Router<AppState> {
                     "/graphics/{id}",
                     get(graphics_status).post(graphics_command),
                 )
-                .route("/control/{id}/text", post(send_text_message))
+                .route(
+                    "/graphics/{id}/automation/preview",
+                    post(automation_preview),
+                )
+                .route("/graphics/fonts", get(get_font_families))
+                .route(
+                    "/graphics/templates",
+                    get(get_graphics_templates).post(save_graphics_template),
+                )
+                .route("/graphics/templates/{id}", delete(delete_graphics_template))
+                .route(
+                    "/graphics/templates/{id}/download",
+                    get(download_graphics_template),
+                )
                 .route("/control/{id}/playout", post(control_playout))
                 .route("/control/{id}/audio", put(update_audio_effects))
                 .route("/control/{id}/ingest", put(select_live_input))
@@ -48,6 +61,7 @@ pub fn routes() -> Router<AppState> {
                 .route("/file/{id}/browse", post(file_browser))
                 .route("/file/{id}/browse-selection", post(browse_selection))
                 .route("/file/{id}/media-info", post(selection_media_info))
+                .route("/file/{id}/media-info-batch", post(media_info_batch))
                 .route("/file/{id}/create-folder", post(add_dir))
                 .route("/file/{id}/rename", post(move_rename))
                 .route("/file/{id}/remove", post(remove))
@@ -80,18 +94,15 @@ pub fn routes() -> Router<AppState> {
                     post(retry_playout_output),
                 )
                 .route("/playout/codecs/{id}", get(get_playout_codecs))
-                .route("/text/fonts", get(get_font_families))
-                .route("/presets/{id}", get(get_presets))
-                .route(
-                    "/presets/{channel}/{id}",
-                    put(update_preset).delete(delete_preset),
-                )
-                .route("/presets/{id}", post(add_preset))
                 .route("/program/{id}", get(get_program))
                 .route("/rundown/{id}", get(get_rundown))
                 .route("/rundown/{id}/probe", post(probe_rundown))
                 .route("/rundown/{id}/queue", post(replace_rundown_queue))
                 .route("/rundown/{id}/item", post(add_rundown_item))
+                .route(
+                    "/rundown/{id}/items",
+                    post(add_rundown_items).delete(delete_rundown_items),
+                )
                 .route(
                     "/rundown/{id}/item/{item_id}",
                     patch(edit_rundown_item).delete(delete_rundown_item),

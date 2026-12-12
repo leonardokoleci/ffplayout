@@ -10,6 +10,12 @@ import { playlistOperations } from '../composables/helper'
 
 const { genUID } = playlistOperations()
 
+// Guard against out-of-order responses when the query changes quickly.
+let searchSequence = 0
+
+// Guard against stale duration batches after a folder switch.
+let durationSequence = 0
+
 // Sources of extra roots are absolute paths (a Windows drive or any absolute
 // path on Unix), while storage-rooted sources never start with a separator.
 export function isExtraRootSource(source: string) {
@@ -22,6 +28,13 @@ export function joinBrowsePath(parent: string, name: string) {
     }
 
     return `/${parent}/${name}`.replace(/\/[/]+/g, '/')
+}
+
+// Source of a listed file for API calls that expect a path: relative
+// listings of the storage root use the bare name, everything else joins the
+// browsed folder in front.
+export function browseFileSource(folder: string, name: string) {
+    return folder ? joinBrowsePath(folder, name) : name
 }
 
 // Parent of an absolute or storage-relative browse path, without a trailing
@@ -38,6 +51,14 @@ export const useMedia = defineStore('media', {
         currentPath: '',
         crumbs: [] as Crumb[],
         selectedFiles: [] as string[],
+        // Active while a search query is set: folders and files are browse
+        // sources from anywhere below the searched folder, files carry the
+        // full path in `source` for playlist drops.
+        searchQuery: '',
+        searchResults: null as null | {
+            folders: { uid: string; name: string; source: string }[]
+            files: any[]
+        },
         folderTree: {
             source: '',
             parent: '',
@@ -184,7 +205,10 @@ export const useMedia = defineStore('media', {
             await authFetch<any>(`/api/file/${id}/browse`, {
                 method: 'POST',
                 headers: { ...configStore.contentType, ...authStore.authHeader },
-                body: JSON.stringify({ source: path, folders_only: foldersOnly }),
+                // Fast listing without ffprobe: durations arrive afterwards
+                // through the batch endpoint, so large folders open
+                // instantly.
+                body: JSON.stringify({ source: path, folders_only: foldersOnly, with_duration: false }),
             })
                 .then((data) => {
                     if (isExtraRootSource(data.source)) {
@@ -220,22 +244,130 @@ export const useMedia = defineStore('media', {
                         data.folders = Array.isArray(data.folders)
                             ? data.folders.map((i: any) => ({ uid: genUID(), name: i }))
                             : []
-                        data.files = Array.isArray(data.files) ? data.files : []
+                        data.files = Array.isArray(data.files)
+                            ? data.files.map((i: any) => ({ ...i, uid: genUID() }))
+                            : []
                         this.folderList = data
                     } else {
                         this.currentPath = path
                         this.crumbs = crumbs
+                        // Navigating leaves the search results mode.
+                        this.searchQuery = ''
+                        this.searchResults = null
                         // A new folder listing invalidates any selection.
                         this.selectedFiles = []
                         data.parent_folders = data.parent_folders?.map((i: any) => ({ uid: genUID(), name: i })) ?? []
                         data.folders = Array.isArray(data.folders)
                             ? data.folders.map((i: any) => ({ uid: genUID(), name: i }))
                             : []
-                        data.files = Array.isArray(data.files) ? data.files : []
+                        // Stable list keys, also for listings without probe.
+                        data.files = Array.isArray(data.files)
+                            ? data.files.map((i: any) => ({ ...i, uid: genUID() }))
+                            : []
                         this.folderTree = data
                     }
                 })
                 .catch((error) => {
+                    const message =
+                        error instanceof AuthFetchError && error.message ? error.message : i18n.t('media.notExists')
+
+                    indexStore.msgAlert('error', message, 3)
+                })
+
+            this.isLoading = false
+
+            if (!foldersOnly) {
+                void this.fetchDurations()
+            }
+        },
+
+        // Fill the missing durations of the current listing with one
+        // background request, so large folders open instantly. A folder
+        // switch while probing invalidates the result.
+        async fetchDurations() {
+            const sequence = ++durationSequence
+            const authStore = useAuth()
+            const configStore = useConfig()
+            const id = configStore.channels[configStore.i]?.id
+
+            const path = this.currentPath
+            const sources = this.folderTree.files.map((file: any) =>
+                browseFileSource(this.folderTree.source, file.name),
+            )
+
+            if (!sources.length) return
+
+            try {
+                const durations = await authFetch<number[]>(`/api/file/${id}/media-info-batch`, {
+                    method: 'POST',
+                    headers: { ...configStore.contentType, ...authStore.authHeader },
+                    body: JSON.stringify({ sources }),
+                })
+
+                if (sequence !== durationSequence || path !== this.currentPath) return
+
+                for (const [index, file] of this.folderTree.files.entries()) {
+                    if (!file.duration) {
+                        file.duration = durations[index] ?? 0
+                    }
+                }
+            } catch {
+                // Durations stay at the listing default; drops re-probe on
+                // demand.
+            }
+        },
+
+        // Backend-driven recursive name search below the current folder.
+        // An empty query leaves the results mode and shows the folder again.
+        async searchFiles(query: string) {
+            const term = query.trim()
+            this.searchQuery = term
+
+            // Invalidate any in-flight request first, so clearing the query
+            // cannot be overwritten by a late response.
+            const sequence = ++searchSequence
+
+            if (!term) {
+                this.searchResults = null
+
+                return
+            }
+
+            const authStore = useAuth()
+            const configStore = useConfig()
+            const indexStore = useIndex()
+            const id = configStore.channels[configStore.i]?.id
+
+            this.isLoading = true
+
+            await authFetch<any>(`/api/file/${id}/browse`, {
+                method: 'POST',
+                headers: { ...configStore.contentType, ...authStore.authHeader },
+                body: JSON.stringify({ source: this.currentPath || '/', search: term, folders_only: false }),
+            })
+                .then((data) => {
+                    if (sequence !== searchSequence) return
+
+                    // The backend reports full browse sources in `name`;
+                    // display the base name and keep the path in `source`.
+                    const folders = (Array.isArray(data.folders) ? data.folders : []).map((source: string) => ({
+                        uid: genUID(),
+                        name: source.split('/').filter(Boolean).slice(-1)[0] ?? source,
+                        source,
+                    }))
+                    const files = (Array.isArray(data.files) ? data.files : []).map((file: any) => ({
+                        uid: genUID(),
+                        name: String(file.name).split('/').filter(Boolean).slice(-1)[0] ?? file.name,
+                        source: file.name,
+                        duration: file.duration ?? 0,
+                    }))
+
+                    this.selectedFiles = []
+                    this.searchResults = { folders, files }
+                })
+                .catch((error) => {
+                    if (sequence !== searchSequence) return
+
                     const message =
                         error instanceof AuthFetchError && error.message ? error.message : i18n.t('media.notExists')
 

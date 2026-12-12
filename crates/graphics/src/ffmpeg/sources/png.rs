@@ -21,7 +21,7 @@ use crate::{
 
 use crate::ffmpeg::{
     compositor::scene::CpuScene,
-    sources::preparation::{Crop, SourcePreparation},
+    sources::preparation::{Crop, ScaleFilter, SourcePreparation},
     text::rgba_to_yuva420p,
 };
 
@@ -34,9 +34,10 @@ impl CpuScene {
         path: &Path,
         size: Option<(u32, u32)>,
     ) -> Result<Arc<Resource>> {
-        self.prepare_png_with_quality(key, path, size, None, true)
+        self.prepare_png_with_filter(key, path, size, None, ScaleFilter::default())
     }
 
+    /// Legacy single-switch control kept for existing callers.
     pub fn prepare_png_with_quality(
         &mut self,
         key: ResourceKey,
@@ -44,6 +45,23 @@ impl CpuScene {
         size: Option<(u32, u32)>,
         crop: Option<Crop>,
         high_quality: bool,
+    ) -> Result<Arc<Resource>> {
+        self.prepare_png_with_filter(
+            key,
+            path,
+            size,
+            crop,
+            ScaleFilter::from_quality(high_quality),
+        )
+    }
+
+    pub fn prepare_png_with_filter(
+        &mut self,
+        key: ResourceKey,
+        path: &Path,
+        size: Option<(u32, u32)>,
+        crop: Option<Crop>,
+        filter: ScaleFilter,
     ) -> Result<Arc<Resource>> {
         if let Some((width, height)) = size {
             ensure!(
@@ -158,12 +176,12 @@ impl CpuScene {
                 source.data_mut(0)[row * stride..row * stride + width].copy_from_slice(pixels);
             }
 
-            SourcePreparation::default().prepare_with_quality(
+            SourcePreparation::default().prepare_with_filter(
                 &source,
                 None,
                 Alpha::Straight,
                 size,
-                high_quality,
+                filter,
             )?
         } else {
             rgba_to_yuva420p(&bitmap)?
@@ -233,6 +251,7 @@ mod tests {
                     resource: key,
                     z: 0,
                     scope: Scope::default(),
+                    clip: None,
                     canvas: (4, 4),
                     position: (0, 0),
                     opacity: 1.0,

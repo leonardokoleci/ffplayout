@@ -99,5 +99,8 @@ export function playoutDisplay(
     if (ingest && mode === 'playlist') {
         return { clip: scheduled?.clip, remaining: scheduled?.remaining, progress: scheduled?.progress ?? 0 }
     }
-    return { clip: current, remaining: Math.max(0, current.out - elapsed), progress }
+    const duration = Math.max(0, (current?.out ?? 0) - (current?.in ?? 0))
+    const safeElapsed = Math.min(duration, Math.max(0, elapsed || 0))
+    const safeProgress = duration > 0 ? Math.min(100, Math.max(0, (safeElapsed / duration) * 100)) : Math.min(100, Math.max(0, progress || 0))
+    return { clip: current, remaining: Math.max(0, duration - safeElapsed), progress: safeProgress }
 }

@@ -204,8 +204,8 @@ pub fn rasterize_overlay_text_bounded(
 ) -> Result<StraightRgbaBitmap> {
     anyhow::ensure!(text.len() <= 64 * 1024, "text exceeds 64 KiB");
     anyhow::ensure!(
-        output_width > 0 && output_height > 0 && output_width <= 8192 && output_height <= 8192,
-        "text canvas must be within 1..8192"
+        output_width > 0 && output_height > 0 && output_width <= 16384 && output_height <= 8192,
+        "text canvas must be within 1..16384"
     );
     if !config.font_size.is_finite() || config.font_size <= 0.0 || config.font_size > 8192.0 {
         return Err(anyhow!("text font size must be a positive number"));
@@ -215,19 +215,74 @@ pub fn rasterize_overlay_text_bounded(
         .background
         .map(|background| background.padding)
         .unwrap_or(0);
-    let render_width = render_width(config, text, output_width, padding);
-    let text_width = render_width
-        .saturating_sub(padding.saturating_mul(2))
-        .max(2);
-    let text_height = output_height
-        .saturating_sub(padding.saturating_mul(2))
-        .max(2);
     let line_height = (config.font_size + config.line_spacing.max(0.0))
         .ceil()
         .max(config.font_size);
+    let mut renderer = renderer().lock().unwrap_or_else(PoisonError::into_inner);
+    let TextRenderer {
+        font_system,
+        swash_cache,
+        cache_checked,
+    } = &mut *renderer;
+    let metrics = Metrics::new(config.font_size, line_height);
+    let mut buffer = Buffer::new(font_system, metrics);
+
+    let mut attrs = Attrs::new();
+
+    if let Some(family) = &config.font_family {
+        attrs = attrs.family(Family::Name(family));
+    }
+
+    attrs = attrs.weight(cosmic_weight(config.font_weight));
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
+
+    let scrolling = !matches!(config.scroll, TextScroll::None);
+    // Shape without constraints first: the exact laid-out extents drive the
+    // raster canvas, and marquee text must never wrap mid-line.
+    buffer.set_size(None, None);
+    buffer.shape_until_scroll(font_system, false);
+    let (natural_width, natural_height) = measured_extents(&buffer);
+
+    let (render_width, canvas_height) = if scrolling {
+        let unclamped_width = even(natural_width.saturating_add(padding.saturating_mul(2)));
+        if unclamped_width > output_width {
+            eprintln!(
+                "scrolling text is truncated to {output_width} px; shorten the text or lower the font size"
+            );
+        }
+        let width = unclamped_width.min(output_width).max(2);
+        let height = natural_height
+            .saturating_add(padding.saturating_mul(2))
+            .min(output_height)
+            .max(2);
+
+        (width, height)
+    } else if natural_width.saturating_add(padding.saturating_mul(2)) <= output_width {
+        let width = even(natural_width.saturating_add(padding.saturating_mul(2))).max(2);
+        let height = natural_height
+            .saturating_add(padding.saturating_mul(2))
+            .min(output_height)
+            .max(2);
+
+        (width, height)
+    } else {
+        let width = output_width.max(2);
+        buffer.set_size(
+            Some(width.saturating_sub(padding.saturating_mul(2)).max(2) as f32),
+            None,
+        );
+        buffer.shape_until_scroll(font_system, false);
+        let (_, wrapped_height) = measured_extents(&buffer);
+        let height = wrapped_height
+            .saturating_add(padding.saturating_mul(2))
+            .min(output_height)
+            .max(2);
+
+        (width, height)
+    };
 
     let pixels = (render_width as usize)
-        .checked_mul(output_height as usize)
+        .checked_mul(canvas_height as usize)
         .ok_or_else(|| anyhow!("text workspace dimensions overflow"))?;
     let workspace = pixels
         .checked_mul(8)
@@ -238,25 +293,6 @@ pub fn rasterize_overlay_text_bounded(
     );
     let _reservation = budget.map(|budget| budget.reserve(workspace)).transpose()?;
     let mut rgba = vec![0_u8; pixels * 4];
-    let mut renderer = renderer().lock().unwrap_or_else(PoisonError::into_inner);
-    let TextRenderer {
-        font_system,
-        swash_cache,
-        cache_checked,
-    } = &mut *renderer;
-    let metrics = Metrics::new(config.font_size, line_height);
-    let mut buffer = Buffer::new(font_system, metrics);
-    buffer.set_size(Some(text_width as f32), Some(text_height as f32));
-
-    let mut attrs = Attrs::new();
-
-    if let Some(family) = &config.font_family {
-        attrs = attrs.family(Family::Name(family));
-    }
-
-    attrs = attrs.weight(cosmic_weight(config.font_weight));
-    buffer.set_text(text, &attrs, Shaping::Advanced, None);
-    buffer.shape_until_scroll(font_system, false);
 
     let text_color = Color::rgba(
         config.text_color.r,
@@ -277,7 +313,7 @@ pub fn rasterize_overlay_text_bounded(
                 width,
                 height,
                 render_width,
-                output_height,
+                canvas_height,
             ) else {
                 return;
             };
@@ -299,7 +335,7 @@ pub fn rasterize_overlay_text_bounded(
     bounds.expand(
         padding as usize,
         render_width as usize,
-        output_height as usize,
+        canvas_height as usize,
     );
 
     if let Some(background) = config.background {
@@ -341,15 +377,16 @@ pub fn rasterize_overlay_text_bounded(
     })
 }
 
-fn render_width(config: &TextStyle, text: &str, output_width: u32, padding: u32) -> u32 {
-    if matches!(config.scroll, TextScroll::None) {
-        return output_width.max(2);
+/// Exact laid-out extents from the current buffer shape, from glyph runs.
+fn measured_extents(buffer: &Buffer) -> (u32, u32) {
+    let mut width = 0.0_f32;
+    let mut height = 0.0_f32;
+    for run in buffer.layout_runs() {
+        width = width.max(run.line_w);
+        height = height.max(run.line_top + run.line_height);
     }
 
-    let estimated_text_width = (text.chars().count() as f32 * config.font_size * 0.75).ceil();
-    let estimated = estimated_text_width as u32 + padding.saturating_mul(2);
-    let max_width = output_width.saturating_mul(8).max(output_width);
-    even(estimated.max(output_width).min(max_width)).max(2)
+    (width.ceil() as u32, height.ceil() as u32)
 }
 
 fn cosmic_weight(weight: TextWeight) -> Weight {

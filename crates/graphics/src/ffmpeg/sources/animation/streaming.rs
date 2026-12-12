@@ -318,10 +318,10 @@ fn run(
     } = limits;
     let mut input_options = Dictionary::new();
     input_options.set("protocol_whitelist", "file");
-    input_options.set("format_whitelist", "gif,mov,matroska,webm,avi,mpegts");
+    input_options.set("format_whitelist", "gif,mov,mp4,matroska,webm,avi,mpegts");
     let input = format::input_with_dictionary(&path, input_options)?;
     let mut decoder = LogoDecoder::new(input, style, 2, 2, options.crop)?;
-    decoder.set_high_quality(options.high_quality);
+    decoder.set_scale_filter(options.filter);
     decoder.initialize_origin(|| stop.is_cancelled())?;
     let mut cache = Frames::new();
     let mut processed = BTreeMap::<Instance, i64>::new();
@@ -384,17 +384,13 @@ fn run(
             cache.clear();
             end = 0;
         }
+        let mut rewound_after_empty = false;
         'decode: while !stop.is_cancelled() && end <= local.saturating_add(LOOKAHEAD) {
-            if request.elapsed.load(Ordering::Acquire) != elapsed {
-                break 'decode;
-            }
-            if request.frame_epoch.load(Ordering::Acquire)
-                != shared.frame_epoch.load(Ordering::Acquire)
-                || shared
-                    .requests
-                    .load()
-                    .get(&instance)
-                    .is_none_or(|current| !Arc::ptr_eq(current, &request))
+            if shared
+                .requests
+                .load()
+                .get(&instance)
+                .is_none_or(|current| !Arc::ptr_eq(current, &request))
             {
                 continue 'requests;
             }
@@ -428,14 +424,6 @@ fn run(
                 if stop.is_cancelled() {
                     return Ok(());
                 }
-                if request.elapsed.load(Ordering::Acquire) != elapsed {
-                    break 'decode;
-                }
-                if request.frame_epoch.load(Ordering::Acquire)
-                    != shared.frame_epoch.load(Ordering::Acquire)
-                {
-                    continue 'requests;
-                }
                 match budget.reserve(frame_bytes) {
                     Ok(lease) => break lease,
                     Err(_) if cache.iter().any(|(timing, _)| timing.contains(local)) => {
@@ -446,6 +434,18 @@ fn run(
             };
             let decoded = decoder.next_frame_with_cancel(|| stop.is_cancelled())?;
             let Some(decoded) = decoded else {
+                if end == 0 && !rewound_after_empty {
+                    decoder.rewind()?;
+                    cache.clear();
+                    end = 0;
+                    rewound_after_empty = true;
+                    let Some(mapped) = local_time(shared, elapsed, options) else {
+                        break;
+                    };
+                    local = mapped;
+                    continue;
+                }
+
                 ensure!(
                     end > 0,
                     "animation has no decodable frames at requested position"

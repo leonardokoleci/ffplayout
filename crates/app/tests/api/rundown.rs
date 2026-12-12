@@ -387,3 +387,102 @@ async fn rundown_queue_crud_cursor_and_authorization() {
     assert!(queue["head_item_id"].is_null());
     assert_eq!(queue["items"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+#[serial]
+async fn rundown_items_round_trip_notes_and_colors() {
+    let fixture = security_fixture().await;
+    let user = access_token(&fixture.state, 1).await;
+
+    // A new item carries its operator annotation into the response and queue.
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/rundown/1/item",
+            Some(&user),
+            json!({"source": "rtmp://live.example/one", "note": "Guest intro - mic 2", "color": "amber"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(created["note"], json!("Guest intro - mic 2"));
+    assert_eq!(created["color"], json!("amber"));
+
+    let id = created["id"].as_i64().unwrap();
+
+    let queue = get_queue(&fixture, &user).await;
+    let items = queue["items"].as_array().unwrap();
+    assert_eq!(items[0]["note"], json!("Guest intro - mic 2"));
+    assert_eq!(items[0]["color"], json!("amber"));
+
+    // Editing with an empty string clears both fields.
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "PATCH",
+            &format!("/api/rundown/1/item/{id}"),
+            Some(&user),
+            json!({"note": "", "color": ""}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let edited: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert!(edited["note"].is_null());
+    assert!(edited["color"].is_null());
+
+    // Colors outside the fixed palette are rejected on insert and on edit.
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/rundown/1/item",
+            Some(&user),
+            json!({"source": "rtmp://live.example/two", "color": "pink"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "PATCH",
+            &format!("/api/rundown/1/item/{id}"),
+            Some(&user),
+            json!({"color": "pink"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Imported sources start unannotated even when the import body carries
+    // the fields: notes and colors are operator metadata, not playlist content.
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(raw_request(
+            "POST",
+            "/api/rundown/1/queue",
+            Some(&user),
+            "application/json",
+            r#"{"program": [{"source": "rtmp://live.example/three", "note": "dropped", "color": "red"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let queue = get_queue(&fixture, &user).await;
+    let items = queue["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0]["note"].is_null());
+    assert!(items[0]["color"].is_null());
+}

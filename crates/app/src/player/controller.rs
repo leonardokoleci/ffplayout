@@ -35,10 +35,7 @@ use crate::{
         output::{logo_config, player},
         utils::Media,
     },
-    utils::{
-        config::PlayoutConfig, errors::ServiceError, logging::Target, system::SystemStat,
-        text::text_config,
-    },
+    utils::{config::PlayoutConfig, errors::ServiceError, logging::Target, system::SystemStat},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -195,10 +192,6 @@ impl ChannelManager {
             })
             .collect::<Result<HashMap<_, _>, _>>()?;
         let text_overlay = TextOverlayState::default();
-        if let Some(preset) = config.text.preset.as_ref() {
-            let text = (!preset.use_filename).then(|| preset.text.clone());
-            text_overlay.set(Some(text_config(preset, text, preset.use_filename)));
-        }
 
         let graphics = Arc::new(GraphicsPreparer::new());
         graphics

@@ -18,6 +18,7 @@ const isChannelRoute = computed(() => route.name === 'configure-channel')
 const isGeneralRoute = computed(() => route.name === 'configure-general')
 const isAudioRoute = computed(() => route.name === 'configure-audio')
 const isRecordingRoute = computed(() => route.name === 'configure-recording')
+const isEpgRulesRoute = computed(() => route.name === 'configure-epg')
 const isUserRoute = computed(() => route.name === 'configure-user')
 const isGlobalRoute = computed(() => route.name === 'configure-global')
 const channelQuery = computed(() => ({ channel: route.query.channel }))
@@ -62,6 +63,14 @@ const channelQuery = computed(() => ({ channel: route.query.channel }))
                 :class="isRecordingRoute && 'bg-base-100/40'"
             >
                 {{ t('config.recording') }}
+            </RouterLink>
+            <RouterLink
+                v-if="authStore.role !== 'user'"
+                :to="{ name: 'configure-epg', query: channelQuery }"
+                class="join-item btn btn-sm btn-primary mt-1 duration-500"
+                :class="isEpgRulesRoute && 'bg-base-100/40'"
+            >
+                {{ t('config.epgRules') }}
             </RouterLink>
             <RouterLink
                 v-if="authStore.role !== 'user'"

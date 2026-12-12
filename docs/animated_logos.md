@@ -6,8 +6,8 @@ channel is running, including during live ingest. See
 
 The existing logo path accepts a static image, animated GIF, or local video file.
 Animated sources repeat indefinitely, ignoring a file's finite repeat count.
-Animation uses the existing logo path and the quality/cache controls described
-below. Existing logo scale, position,
+Animation uses the existing logo path and the scaling-filter/cache controls
+described below. Existing logo scale, position,
 opacity and fades apply. Paths remain relative to channel storage in the frontend.
 
 GIF frame delays may differ from one image to the next. Video presentation
@@ -121,18 +121,22 @@ Threading reduces wall latency, not aggregate CPU proportionally. Large full-fra
 animations still need an adequate decoding/preparation budget; see the
 [measurements](development/graphics-testing.md#source-alpha-preparation-2026-11-05).
 
-## Quality and animation cache controls
+## Scaling filter and animation cache controls
 
-The Graphics page offers **High quality scaling** per manual/playlist layer and
-for the Program Logo. It defaults to enabled, including existing definitions that
-omit the new `high_quality` field. Enabled uses associated-RGB filtering for alpha
-edges; disabled restores faster independent straight-color/alpha scaling and can
-show colored fringes. Unscaled compatible images keep their existing fast path.
-Encoded-premultiplied sources always receive correct normalization, even with the
-switch disabled; this switch does not bypass alpha interpretation or color checks.
-In the current implementation premultiplied sources retain the high-quality path
-in both modes. Layer quality changes apply on Take/Start or the next clip start;
-Apply layout/Show/Hide do not reprepare pixels. The Program Logo updates live.
+Manual/playlist layers select a per-layer **Scaling filter** when the source is
+prepared: `bilinear` (default, antialiased and alpha-aware), `fast` (bilinear
+filtering color and alpha independently — the cheapest path, which can show
+colored fringes on transparent sources), `bicubic`, `lanczos` (sharpest, most
+CPU) or `nearest` (pixel art). The filter applies whenever the source is
+actually resized, including after a crop, and covers opaque video/GIF just like
+transparent PNG. Unscaled sources keep their fast conversion path. Encoded
+premultiplied sources always receive correct normalization; no filter choice
+bypasses alpha interpretation or color checks. Older definitions that only set
+`high_quality` map `true` to `bilinear` and `false` to `fast`; an explicit
+`scale_filter` wins. Layer filter changes apply on Take/Start or the next clip
+start; Apply layout/Show/Hide do not reprepare pixels. The Program Logo keeps
+its single **High quality scaling** switch (`processing.logo_high_quality`),
+which selects between the `fast` and `bilinear` paths and updates live.
 
 **Graphics → Settings → Animation cache (MiB)** sets the per-source cache
 ceiling for this channel: default 128 MiB, range 32–1024 MiB, allocated on demand.
@@ -147,7 +151,7 @@ and playlist graphics snapshot the new limit; existing layers keep their cache
 until taken/started again. An enabled Program Logo is reloaded in the background
 and keeps its previous surface until the replacement is ready. This avoids
 partially discarding a fully cached animation during playback. Channel settings
-persist in the database; per-layer quality persists in existing JSON definitions.
+persist in the database; the per-layer filter persists in existing JSON definitions.
 
 ## Timing and outputs
 

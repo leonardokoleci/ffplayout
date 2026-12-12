@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { useManualGraphicsControl, type ManualGraphicsStatus } from '../manualGraphics.ts'
+import {
+    graphicLayerOrder,
+    reorderGraphicZ,
+    useManualGraphicsControl,
+    type ManualGraphicLayer,
+    type ManualGraphicsStatus,
+} from '../manualGraphics.ts'
 
 function status(revision: number): ManualGraphicsStatus {
     return {
@@ -20,6 +26,17 @@ function status(revision: number): ManualGraphicsStatus {
     }
 }
 
+function layer(id: number, z: number): ManualGraphicLayer {
+    return {
+        layer: id,
+        name: `Layer ${id}`,
+        settings: { action: 'take', at: 0, layer: id, source: 'graphic.png', z_index: z },
+        running: false,
+        visible: true,
+        active: false,
+    }
+}
+
 function deferred<T>() {
     let resolve!: (value: T) => void
     const promise = new Promise<T>((complete) => {
@@ -27,6 +44,21 @@ function deferred<T>() {
     })
     return { promise, resolve }
 }
+
+test('manual layers reorder by distinct z values with topmost first', () => {
+    const layers = [layer(1, 0), layer(2, 1), layer(3, 2)]
+    assert.deepEqual(
+        graphicLayerOrder(layers).map((item) => item.layer),
+        [3, 2, 1],
+    )
+    assert.deepEqual(reorderGraphicZ(layers, 3, 1), [
+        { layer: 2, z_index: 2 },
+        { layer: 1, z_index: 1 },
+        { layer: 3, z_index: 0 },
+    ])
+    assert.deepEqual(reorderGraphicZ(layers, 1, 1), [])
+    assert.deepEqual(reorderGraphicZ([], 1, 2), [])
+})
 
 test('a failed status poll retains the current layer instances until a successful refresh', async () => {
     let fail = false

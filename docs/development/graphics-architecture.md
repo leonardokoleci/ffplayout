@@ -366,19 +366,15 @@ the backend-independent scene core.
 Source repetition uses exact rational duration before rounding, including
 30000/1001 fps, and declares hide or hold-last on finite completion.
 
-A layer presentation independently supports entrance → hold → exit → repeat pause. A static
-surface holds indefinitely by default. Repeating that transition requires a finite
-hold and a positive visible duration. `pause_us` defaults to zero and retains an
-active transparent presentation between repetitions, so controllers cannot expire
-it during the gap. Finite total duration is visible-duration × count + pause ×
-(count − 1); no pause follows the last presentation. Stopping in a gap cancels
-future repetitions immediately. Durations are integer microseconds on canonical
-program time; future configuration adapters translate seconds. Stop fades from the
-current opacity, repeated stops do not extend it, and stopping during automatic
-exit cannot push its deadline back. Pauses do not advance the clock. Source repeats
-and layer repeats are separate: replaying a fade cycle does not implicitly restart
-an animated source. Existing logo settings still use their established infinite
-source looping; finite repeats are currently an internal capability.
+A layer presentation is one entrance → optional hold → exit envelope. A static
+surface holds indefinitely by default; an explicit hold gives it a finite end.
+Durations are integer microseconds on canonical program time; future configuration
+adapters translate seconds. Stop fades from the current opacity, repeated stops do
+not extend it, and stopping during automatic exit cannot push its deadline back.
+Playback pause freezes the graphics clock. Source repetition is separate from layer
+timing: replaying an animated source does not restart its fade. Existing logo settings
+still use their established infinite source looping; finite repeats are currently an
+internal capability.
 
 Multi-part lower thirds must be prepared as one graphic before a group fade;
 fading overlapping children independently is not equivalent. No general nested
@@ -390,7 +386,7 @@ work, rather than hidden requirements of this increment.
 
 Tests cover bounded command/resource capacity, rejection of stale completions,
 immutable snapshots and delayed retirement, ordered layers, visibility/layout
-updates, fades, repeat boundaries, stop/clear and program-clock reset. CPU tests
+updates, fades, source boundaries, stop/clear and program-clock reset. CPU tests
 compare multiple translucent/fading layers byte-for-byte with the existing blend
 path and check unsupported color/resource failure containment.
 
@@ -679,7 +675,7 @@ workers. Cancellation tickets only signal/wake. The service retains join handles
 joins outside the video thread and prevents overlapping workers across restarts.
 
 Frame selection uses source timestamps and presentation elapsed time. Source
-repeat/completion and fade-cycle repeat remain independent. Each take has a new
+repeat/completion is independent from layer timing. Each take has a new
 anchor; layout/opacity updates and visibility retain it. Exact rational source
 periods avoid drift. The streaming decoder coalesces bounded per-presentation
 requests and atomically publishes immutable ready surfaces through `arc-swap`.

@@ -2,6 +2,7 @@
 import { onMounted, onBeforeUnmount, computed, ref, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type MoqWatch from '@moq/watch/element'
+import { wallClockTime } from '@moq/hang/catalog'
 import { authFetch } from '@/composables/authFetch'
 import type { moqDiagnostics } from '@/composables/moqDiagnostics'
 import { refreshMoqTicketOnDisconnect } from '@/composables/moqTicketRefresh'
@@ -12,7 +13,11 @@ import { moqRelayUrl, type MoqBootstrap } from '@/composables/moqConnection'
 const props = withDefaults(defineProps<{ channel: number; publicAccess?: boolean; audioMeter?: boolean }>(), {
     publicAccess: false,
 })
-const emit = defineEmits<{ audioLevel: [level: AudioLevel | null]; unavailable: [reason: string] }>()
+const emit = defineEmits<{
+    audioLevel: [level: AudioLevel | null]
+    latency: [milliseconds: number | null]
+    unavailable: [reason: string]
+}>()
 const { t } = useI18n()
 // Explicitly opt in before mounting; production and public playback stay quiet.
 const diagnosticsEnabled =
@@ -37,6 +42,9 @@ let disposed = false
 let unavailableReported = false
 let connected = false
 let startupTimer: ReturnType<typeof setTimeout> | undefined
+let latencyTimer: ReturnType<typeof setInterval> | undefined
+let latencyBaseMs = 0
+let latencyEma: number | undefined
 
 function reportUnavailable(reason: unknown) {
     if (disposed || unavailableReported) return
@@ -45,6 +53,7 @@ function reportUnavailable(reason: unknown) {
         clearTimeout(startupTimer)
         startupTimer = undefined
     }
+    emit('latency', 0)
     emit('unavailable', reason instanceof Error ? reason.message : String(reason))
 }
 
@@ -75,6 +84,7 @@ async function connect(prefetched?: MoqBootstrap, signal?: AbortSignal) {
         const config = prefetched ?? (await loadConfig(signal))
         if (disposed || signal?.aborted || !player) return
         const relay = moqRelayUrl(config, props.channel)
+        latencyBaseMs = Number.isFinite(config.delay_ms) ? Math.max(0, config.delay_ms) : 0
         player.setAttribute('delay', `${config.delay_ms}ms`)
         player.name = config.broadcast
         player.url = relay
@@ -163,6 +173,34 @@ onMounted(async () => {
         if (!props.publicAccess) {
             refreshMoqTicketOnDisconnect(player.signals, player.connection, (signal) => connect(undefined, signal))
         }
+        emit('latency', 0)
+        latencyTimer = setInterval(() => {
+            const video = player?.renderer.out.timestamp.peek()
+            if (!player || player.paused || document.hidden || video === undefined) {
+                emit('latency', 0)
+                return
+            }
+
+            let sample: number | undefined
+            const clock = player.broadcast.out.catalog.peek()?.clock
+            if (clock) {
+                try {
+                    const wall = wallClockTime(clock, Math.floor(video), 1000).getTime()
+                    sample = Math.max(0, Date.now() - wall)
+                } catch {
+                    sample = undefined
+                }
+            }
+
+            if (sample === undefined) {
+                const target = player.sync.now()
+                sample = target === undefined ? undefined : latencyBaseMs + Math.max(0, target - video)
+            }
+            if (sample === undefined) return
+
+            latencyEma = latencyEma === undefined ? sample : latencyEma * 0.8 + sample * 0.2
+            emit('latency', latencyEma)
+        }, 250)
         await connect(config)
     } catch (reason) {
         error.value = true
@@ -179,6 +217,11 @@ onBeforeUnmount(() => {
         clearTimeout(startupTimer)
         startupTimer = undefined
     }
+    if (latencyTimer) {
+        clearInterval(latencyTimer)
+        latencyTimer = undefined
+    }
+    latencyEma = undefined
     measurements.value?.close()
     if (player) {
         player.paused = true

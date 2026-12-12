@@ -61,7 +61,7 @@ export const stringFormatter = () => {
 
     function secToHMS(sec: number | null | undefined): string {
         if (typeof sec !== 'number' || !Number.isFinite(sec)) {
-            return '—'
+            return '--:--:--'
         }
 
         const sign = Math.sign(sec)
@@ -121,7 +121,7 @@ export const stringFormatter = () => {
 
     function toMin(sec: number | null | undefined): string {
         if (typeof sec !== 'number' || !Number.isFinite(sec)) {
-            return '—'
+            return '--:--'
         }
         if (sec) {
             const minutes = Math.floor(sec / 60)

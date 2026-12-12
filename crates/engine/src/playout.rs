@@ -208,6 +208,8 @@ pub(crate) fn play_clip_with_external_audio<O: FrameOutput>(
         )
     };
 
+    playback_control.finish_clip_position(timeline.video_pts, timeline.audio_pts);
+
     if result.is_ok() {
         logo_fade_plan.finish(timeline);
     }
@@ -501,6 +503,13 @@ pub(crate) fn play_opened_input<O: FrameOutput>(
         .then_some(options.seek_seconds)
         .flatten();
     let seek_us = seek_seconds.map(seconds_to_microseconds).unwrap_or(0);
+    options.playback_control.begin_clip_position(
+        timeline.video_pts,
+        timeline.audio_pts,
+        seek_seconds.unwrap_or(0.0),
+        f64::from(cfg.fps),
+        f64::from(cfg.sample_rate),
+    );
     let (has_video, embedded_audio, video_has_invalid_time_base, audio_has_invalid_time_base) = {
         let streams = ictx.streams();
         let video_stream = streams.best(media::Type::Video);
@@ -1317,6 +1326,7 @@ fn receive_audio_frames<O: FrameOutput>(
         audio.source_next_pts = converted.pts().map(|pts| pts + samples);
         timeline.audio_pts += samples;
         *decoded_samples += samples;
+        playback_control.update_clip_position(timeline.video_pts, timeline.audio_pts);
     }
 
     Ok(())

@@ -1,12 +1,14 @@
 # Playlist graphics (experimental)
 
 Playlist items accept an optional `graphics` array for static PNG/AVIF images, animated GIF/AVIF sources and local videos, multiple
-layers, opacity/z-index, fades and finite or endless repetitions. Existing
+layers, opacity/z-index, fades and finite or endless source repetitions. Existing
 playlists remain valid. No migration or feature flag is required. The frontend
 provides an experimental action form in the playlist clip editor and preserves
 this data on save/load. Its position canvas supports proportional resizing,
-center snapping and a transparency checkerboard. Independent manual live layers
-are available on the [Graphics page](graphics_control.md).
+canvas edge/center snapping with guide lines, undo for recent canvas changes and
+a transparency checkerboard.
+Independent manual live layers are available on the
+[Graphics page](graphics_control.md).
 
 ## Frontend editing
 
@@ -14,10 +16,11 @@ On the player page, edit a playlist item and use its **Graphics** section:
 
 1. Add actions and select their time (seconds after the clip's effective start),
    action type and layer ID. The file browser selects local channel-storage paths.
-2. Configure take position/size, opacity/z-index, fades, optional total duration,
-   repeat pauses, fade-cycle count and independent animated-source repeat/end policy.
-   Source resolution and duration are shown when available. High quality scaling
-   is enabled by default and can be disabled per take.
+2. Configure take position/size, opacity/z-index, fades, optional total duration
+   and independent animated-source repeat/end policy.
+   Source resolution and duration are shown when available. Each take selects a
+   scaling filter (`bilinear` by default; `fast`, `bicubic`, `lanczos` and
+   `nearest` trade CPU against sharpness).
    Update actions change only checked properties. Stop fades out; Clear removes
    immediately; Visibility changes visibility without restarting source time.
 3. Keep actions ordered by time. Move buttons allow explicit equal-time ordering;
@@ -27,7 +30,7 @@ On the player page, edit a playlist item and use its **Graphics** section:
    preview does not render program graphics and this form does not send live Take
    commands.
 
-The form checks numeric fields, repetition rules, event/layer limits and layer
+The form checks numeric fields, source-repeat rules, event/layer limits and layer
 lifecycle/order before accepting edited graphics. File access, decoding, pixel
 budgets and the full compiled scene remain backend checks. Actions beyond the
 clip end are retained with a warning and ignored in playback.
@@ -36,7 +39,7 @@ Initially invalid or unsupported JSON stays intact when editing other clip setti
 An initially valid graphics timeline is revalidated when In/Out changes: extending
 its effective duration can activate previously ignored, conflicting actions and
 must be corrected before confirmation. Ignored actions keep their JSON field/type
-and time-order checks, but their playback settings (such as fade-repeat/hold rules)
+and time-order checks, but their playback settings (such as source-repeat/hold rules)
 are not validated until they fall inside the clip. Unknown fields on recognized
 events are retained. The JSON disclosure is read-only;
 **Remove all graphics** explicitly clears the stored actions. Cancelling the clip
@@ -52,6 +55,48 @@ The reusable `PlaylistGraphicsEditor` receives JSON, effective duration and a
 file-browser loader; it does not own playlist stores or HTTP graphics controls.
 Run its adapter/lifecycle checks with `npm run test:graphics` (Node 24+).
 
+## Filename automation
+
+Rules on **Graphics → Automation** can generate the same events without editing
+each playlist item. Each rule selects a field (`basename`, `path`, `title` or `ad`),
+matches it with a Rust-compatible regular expression, and supplies a JSON event
+template. Rules are evaluated in order; the first enabled match wins. Generated
+events are applied to persistent manual layers by layer number: `take` loads or
+replaces the layer, `visibility` hides or shows it without releasing the source,
+and the editor's **Start or stop layer** action generates `start` or `stop`
+commands so stopped layers release runtime resources. `update`, `clear` and
+`clear_all` control existing layers. Events are validated at save time and again
+at clip start, but they are never written back to the playlist. Playlist-item
+graphics remain clip-local.
+
+Named capture groups become template values. An exact `{{name}}` value is typed
+when possible: numeric captures become numbers and `show`/`hide`, `on`/`off`,
+`yes`/`no` or `true`/`false` become booleans. A capture inside a longer string
+remains a string, so `graphics/{{graphic}}.png` builds a source path. Every
+placeholder in a rule must have a matching named capture, or saving is rejected.
+
+For a clip named `news_GFX_lower3_101_show.mp4`, use this pattern:
+
+```text
+(?i)^news_GFX_(?<graphic>lower3)_(?<layer>\d+)_(?<visible>show|hide)\.mp4$
+```
+
+With this event template:
+
+```json
+[{ "at": 0.0, "action": "visibility", "layer": "{{layer}}", "visible": "{{visible}}" }]
+```
+
+the engine makes an already taken layer `101` visible at clip start. A clip ending
+in `_hide.mp4` hides the same layer without resetting its source clock. The
+**Preview** panel on the Automation tab runs the draft rules
+against a sample source without saving or changing playback.
+
+Saving automation uses `PUT /api/playout/config/{channel}?scope=graphics_automation`;
+unrelated configuration fields are retained. The next clip in the running channel
+uses the updated rules immediately; no restart is required. See
+[filename automation](graphics_control.md#filename-automation) for API details.
+
 ## Example
 
 Paths are relative to channel storage. This example assumes a 1280×720 program
@@ -59,44 +104,41 @@ canvas and `graphics/lower-third.png` inside that storage directory:
 
 ```json
 {
-  "source": "media/clip.mp4",
-  "in": 2.0,
-  "out": 32.0,
-  "duration": 60.0,
-  "graphics": [
-    {
-      "at": 2.0,
-      "action": "take",
-      "layer": 100,
-      "source": "graphics/lower-third.png",
-      "size": [1120, 160],
-      "position": [80, 520],
-      "opacity": 1.0,
-      "z_index": 10,
-      "fade_in": 0.4,
-      "duration": 4.8,
-      "fade_out": 0.4,
-      "pause": 1.0,
-      "repeat": 3
-    },
-    {
-      "at": 20.0,
-      "action": "take",
-      "layer": 100,
-      "source": "graphics/lower-third.png",
-      "size": [1120, 160],
-      "position": [80, 520],
-      "fade_in": 0.4,
-      "fade_out": 0.4
-    },
-    { "at": 22.0, "action": "update", "layer": 100, "opacity": 0.7 },
-    { "at": 27.0, "action": "stop", "layer": 100 }
-  ]
+    "source": "media/clip.mp4",
+    "in": 2.0,
+    "out": 32.0,
+    "duration": 60.0,
+    "graphics": [
+        {
+            "at": 2.0,
+            "action": "take",
+            "layer": 100,
+            "source": "graphics/lower-third.png",
+            "size": [1120, 160],
+            "position": [80, 520],
+            "opacity": 1.0,
+            "z_index": 10,
+            "fade_in": 0.4,
+            "duration": 4.8,
+            "fade_out": 0.4
+        },
+        {
+            "at": 20.0,
+            "action": "take",
+            "layer": 100,
+            "source": "graphics/lower-third.png",
+            "size": [1120, 160],
+            "position": [80, 520],
+            "fade_in": 0.4,
+            "fade_out": 0.4
+        },
+        { "at": 22.0, "action": "update", "layer": 100, "opacity": 0.7 },
+        { "at": 27.0, "action": "stop", "layer": 100 }
+    ]
 }
 ```
 
-The first take runs three complete fade-in → hold → fade-out cycles, with one
-invisible second between cycles, ending at 18.4 seconds. The second reuses the PNG, holds until `stop`, then fades out by
+The first take runs one 4.8-second fade-in → hold → fade-out presentation. The second reuses the PNG, holds until `stop`, then fades out by
 27.4 seconds. A layer ID can be taken again after its previous presentation ends
 or is cleared. Taking an active ID is invalid; use `update` to change it.
 
@@ -105,36 +147,36 @@ or is cleared. Taking an active ID is invalid; use `update` to change it.
 All event times/fade/hold durations use nonnegative seconds. Events must be ordered
 by `at`; equal-time actions retain declaration order.
 
-| Action | Fields | Effect |
-| --- | --- | --- |
-| `take` | `layer`, `source`, optional fields below | Start an image/video layer. |
-| `update` | `layer`; any of `position`, `opacity`, `z_index` | Change without restarting its fade. |
-| `stop` | `layer` | Exit using the take's `fade_out`; repeated stops during that exit do not prolong it. |
-| `visibility` | `layer`, `visible` | Hide/show without resetting the timeline. |
-| `clear` | `layer` | Remove immediately. |
-| `clear_all` | none | Remove clip graphics; keep program logo/text. |
+| Action       | Fields                                           | Effect                                                                               |
+| ------------ | ------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| `take`       | `layer`, `source`, optional fields below         | Start an image/video layer.                                                          |
+| `update`     | `layer`; any of `position`, `opacity`, `z_index` | Change without restarting its fade.                                                  |
+| `stop`       | `layer`                                          | Exit using the take's `fade_out`; repeated stops during that exit do not prolong it. |
+| `visibility` | `layer`, `visible`                               | Hide/show without resetting the timeline.                                            |
+| `clear`      | `layer`                                          | Remove immediately.                                                                  |
+| `clear_all`  | none                                             | Remove clip graphics; keep program logo/text.                                        |
 
-| Optional take field | Default | Meaning |
-| --- | --- | --- |
-| `position` | `[0, 0]` | `[x, y]` in program-canvas pixels. Negative positions are clipped; YUV420 aligns placement to even pixels. |
-| `size` | native size | Prepared `[width, height]`, both even and within 2..8192. Both axes are explicit; a different aspect ratio stretches the image. Odd native PNGs are transparently padded at the right/bottom before YUV conversion/scaling. |
-| `crop` | omitted | Source-relative `[x, y, width, height]` in pixels; only the region is decoded into the surface. Width/height are even and within 2..8192; the region must fit the decoded source (for HTML, the rendered viewport). With `size` the region scales to it; without, the surface keeps the region's native size. For HTML, `size` remains the viewport and the cropped region is shown at its native pixel size. Requires a new take to apply. |
-| `high_quality` | `true` | Alpha-correct source scaling for cleaner edges. Disable for faster straight-alpha scaling. Premultiplied sources are normalized in both modes. Applies when preparing a new take/clip. |
-| `opacity` | `1.0` | Base opacity in `[0, 1]`, multiplied once with fade opacity and image alpha. |
-| `z_index` | `0` | Higher values draw above lower values; ties sort by layer ID. |
-| `fade_in` | `0.0` | Entrance duration. |
-| `duration` | omitted | Total duration of one fade cycle, including fade-in and fade-out. Shorter durations shorten both fades proportionally. Without `duration` or `hold`, fade out before clip end (or an earlier finite source end). |
-| `hold` | omitted | Legacy stand time between fades, excluding fade-in and fade-out. Use either `duration` or `hold`, never both. |
-| `fade_out` | `0.0` | Automatic/manual exit duration; zero removes immediately. |
-| `pause` | `0.0` | Invisible time between cycles. No pause follows the final cycle; it has no effect with one presentation or an indefinite hold. |
-| `repeat` | `1` | Positive total fade-cycle count including the first, or `"forever"`. Repetition requires an explicit `duration` or `hold` and positive cycle duration. |
-| `source_repeat` | `"forever"` | GIF/video plays, including the first: a positive integer or `"forever"`. Independent from fade cycles; ignored for static PNGs. |
-| `source_end` | `"hide"` | After a finite GIF/video repeat count, hide the graphic or use `"hold_last"` to retain the last image. Ignored for static PNGs. |
+| Optional take field   | Default     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `position`            | `[0, 0]`    | `[x, y]` in program-canvas pixels. Negative positions are clipped; YUV420 aligns placement to even pixels.                                                                                                                                                                                                                                                                                                                   |
+| `size`                | native size | Prepared `[width, height]`, both even and within 2..8192. Both axes are explicit; a different aspect ratio stretches the image. With a plain-source `crop`, the cropped region is scaled into this size, and the editors keep the crop locked to this aspect ratio. For HTML, `size` is the browser viewport. Odd native PNGs are transparently padded at the right/bottom before YUV conversion/scaling.                    |
+| `crop`                | omitted     | Source-relative `[x, y, width, height]` in pixels; only the region is decoded into the surface. Width/height are even and within 2..8192; the region must fit the decoded source (for HTML, the rendered viewport). Plain media keeps its placed `size`, so editors lock the crop rectangle to that aspect ratio to avoid stretching or collapsing. HTML keeps the region's native pixel size. Requires a new take to apply. |
+| `scale_filter`        | `"bilinear"` | Per-take resampling kernel used whenever the source is scaled: `fast` (bilinear, filters color and alpha independently — cheapest), `bilinear` (antialiased, alpha-aware), `bicubic`, `lanczos` (sharpest, most CPU) or `nearest` (pixel art). Applies when preparing a new take/clip. |
+| `high_quality`        | `true`      | Legacy switch for definitions predating `scale_filter`: `false` behaves like `scale_filter: "fast"`, `true` like `"bilinear"`. An explicit `scale_filter` wins. |
+| `html_fps`            | `60`        | Browser frame rate for HTML layers, integer 1–120. Lower values reduce CPU work. Applies when preparing a new take/clip.                                                                                                                                                                                                                                                                                                     |
+| `capture_interval_ms` | `100`       | How often an HTML layer may capture a new frame, integer 16–1000 ms. Higher values reduce CPU work. Applies when preparing a new take/clip.                                                                                                                                                                                                                                                                                  |
+| `opacity`             | `1.0`       | Base opacity in `[0, 1]`, multiplied once with fade opacity and image alpha.                                                                                                                                                                                                                                                                                                                                                 |
+| `z_index`             | `0`         | Higher values draw above lower values; ties sort by layer ID.                                                                                                                                                                                                                                                                                                                                                                |
+| `fade_in`             | `0.0`       | Entrance duration.                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `duration`            | omitted     | Total duration of one presentation, including fade-in and fade-out. Shorter durations shorten both fades proportionally. Without `duration` or `hold`, fade out before clip end (or an earlier finite source end).                                                                                                                                                                                                           |
+| `hold`                | omitted     | Legacy stand time between fades, excluding fade-in and fade-out. Use either `duration` or `hold`, never both.                                                                                                                                                                                                                                                                                                                |
+| `fade_out`            | `0.0`       | Automatic/manual exit duration; zero removes immediately.                                                                                                                                                                                                                                                                                                                                                                    |
+| `source_repeat`       | `"forever"` | GIF/video plays, including the first: a positive integer or `"forever"`. Ignored for static images and HTML pages.                                                                                                                                                                                                                                                                                                           |
+| `source_end`          | `"hide"`    | After a finite GIF/video repeat count, hide the graphic or use `"hold_last"` to retain the last image. Ignored for static PNGs.                                                                                                                                                                                                                                                                                              |
 
-For example, `fade_in: 0.5`, `hold: 4`, `fade_out: 0.5`, `pause: 10` and
-`repeat: 3` produces three five-second presentations with two ten-second gaps:
-35 seconds total. `stop` during a gap removes the layer immediately and cancels
-future repetitions. Seeking/pausing preserves the original cycle phase.
+For example, `fade_in: 0.5`, `hold: 4` and `fade_out: 0.5` produce one
+five-second presentation. `stop` during it exits from the current opacity.
+Seeking/pausing preserves the original presentation phase.
 
 Z-index orders clip graphics only. The program logo remains below the scene and
 existing configured/runtime text above it. HLS still composites at the largest
@@ -149,7 +191,7 @@ seek and this elapsed item position are tracked separately.
 
 Pause freezes the graphics clock. Skip/restart/replacement discard the occurrence.
 Events at/after the shortened clip end are ignored, and graphics never extend
-video duration. Endless repetition also ends with its clip. Live takeover hides
+video duration. Endlessly repeating sources also end with their clip. Live takeover hides
 clip graphics while preserving established program logo/text behavior. Returning
 selects the current scheduled item/phase without replaying missed events.
 
@@ -157,16 +199,16 @@ selects the current scheduled item/phase without replaying missed events.
 
 ```json
 {
-  "at": 2,
-  "action": "take",
-  "layer": 101,
-  "source": "graphics/lower-third.mov",
-  "size": [1120, 160],
-  "position": [80, 520],
-  "source_repeat": 2,
-  "source_end": "hold_last",
-  "fade_in": 0.3,
-  "fade_out": 0.3
+    "at": 2,
+    "action": "take",
+    "layer": 101,
+    "source": "graphics/lower-third.mov",
+    "size": [1120, 160],
+    "position": [80, 520],
+    "source_repeat": 2,
+    "source_end": "hold_last",
+    "fade_in": 0.3,
+    "fade_out": 0.3
 }
 ```
 
@@ -176,15 +218,14 @@ Use a video codec/container that preserves alpha for transparent graphics;
 ordinary video is opaque. Native GIF/video dimensions align down to even pixels;
 explicit `size` stretches to that rectangle.
 
-A retake starts the source at zero and reuses cached frames. Update, visibility,
-fade repetition and its invisible pauses do not restart or pause the source.
+A retake starts the source at zero and reuses cached frames. Update and
+visibility do not restart or pause the source.
 A finite source with `hide` fades out before its final repetition ends, using
 the source duration metadata until the decoder knows the exact duration.
 The earlier of the clip end and finite source end also caps explicitly timed
-presentations. A boundary inside an active fade cycle shortens that final cycle;
-earlier cycles and invisible repeat pauses retain their timing. If the remaining
-cycle is shorter than fade-in plus fade-out, both fades shrink proportionally,
-so a short source can still reach full opacity. Stop evaluates that fitted
+presentations. A boundary inside an active presentation shortens its fades
+proportionally. If the remaining duration is shorter than fade-in plus fade-out,
+both fades shrink proportionally, so a short source can still reach full opacity. Stop evaluates that fitted
 curve and cannot brighten the graphic or extend it beyond the boundary. Its
 fade-in starts at `take`, just as for static images. For example, `duration: 10`,
 `fade_in: 1` and `fade_out: 1` give one second of fade-in, eight seconds at full
@@ -212,14 +253,14 @@ continuously while its layer is visible:
 
 ```json
 {
-  "at": 0,
-  "action": "take",
-  "layer": 110,
-  "source": "https://example.com/overlay.html",
-  "size": [640, 160],
-  "position": [320, 540],
-  "fade_in": 0.4,
-  "fade_out": 0.4
+    "at": 0,
+    "action": "take",
+    "layer": 110,
+    "source": "https://example.com/overlay.html",
+    "size": [640, 160],
+    "position": [320, 540],
+    "fade_in": 0.4,
+    "fade_out": 0.4
 }
 ```
 
@@ -294,12 +335,12 @@ without joining on the video thread. Channel shutdown joins tracked workers
 outside frame processing and retains handles after a timeout. Ready queued frames
 remain valid after cancellation. A decoding error retains the last ready image
 and logs a warning; it never stops playout.
-Scheduled takes, visibility entrances and fade repeats request their first visible
-source position up to 500 ms in advance. During that short window, a streamed
+Scheduled takes and visibility entrances request their first visible source
+position up to 500 ms in advance. During that short window, a streamed
 source retains its bounded decoded lookahead; the first visible program frame
 selects the matching source image from it, even with different source/program
 FPS. This does not advance the take or restart the animation clock. Outside the
-window, longer invisible intervals still park the decoder and release its cache.
+window, longer gaps between takes still park the decoder and release its cache.
 Current visible presentations take precedence over a future retake on the same
 layer. A seek/live return or late asset preparation can bypass the lead window;
 in that case the established ready/poster/last-good behavior remains in effect.

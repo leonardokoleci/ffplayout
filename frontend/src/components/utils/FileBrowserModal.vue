@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch, watchEffect } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { AuthFetchError } from '@/composables/authFetch'
+import { browserInitialPath } from '@/composables/browserPath'
 import { stringFormatter } from '@/composables/helper'
 import {
     formatBrowserSelection,
@@ -134,7 +135,7 @@ watch(
         await nextTick()
         if (!props.show) return
         if (!dialog.value?.open) dialog.value?.showModal()
-        void navigate(props.initialPath, true)
+        void navigate(browserInitialPath(props.initialPath), true)
     },
     { immediate: true },
 )

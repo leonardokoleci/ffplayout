@@ -2,7 +2,7 @@
 // @ts-ignore
 import { Splitpanes, Pane } from 'splitpanes'
 
-import { computed, ref, onMounted, watch } from 'vue'
+import { computed, ref, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useWindowSize } from '@vueuse/core'
 import { useHead } from '@unhead/vue'
@@ -94,6 +94,36 @@ watch([width], () => {
 // Anchors the shift-range selection to the last row clicked without modifiers.
 let selectionAnchor = ''
 let dragSelection: any[] = []
+
+// Ctrl+A selects every file of the current folder, Escape clears the
+// selection. Inputs keep the native text shortcuts.
+function onMediaPageKeydown(event: KeyboardEvent) {
+    const target = event.target as HTMLElement | null
+
+    if (target?.closest('input, textarea, select, [contenteditable]')) return
+
+    if (event.key === 'Escape') {
+        mediaStore.selectedFiles = []
+
+        return
+    }
+
+    if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return
+
+    if (event.key.toLowerCase() !== 'a' || !mediaStore.folderTree.files.length) return
+
+    event.preventDefault()
+    selectionAnchor = mediaStore.folderTree.files.at(-1)?.name ?? ''
+    mediaStore.selectedFiles = mediaStore.folderTree.files.map((file: any) => file.name)
+}
+
+onMounted(() => {
+    window.addEventListener('keydown', onMediaPageKeydown)
+})
+
+onBeforeUnmount(() => {
+    window.removeEventListener('keydown', onMediaPageKeydown)
+})
 
 function selectFiles(element: any, event: MouseEvent) {
     // Rename/preview/delete buttons manage their own actions.

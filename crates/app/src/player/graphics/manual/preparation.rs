@@ -63,7 +63,7 @@ pub(super) async fn prepare(
 
 /// Reuse playlist validation/preparation for one manual program layer. Unlike a
 /// clip schedule, an untimed manual graphic holds until explicitly stopped.
-fn prepare_manual(
+pub(super) fn prepare_manual(
     data: Value,
     root: &Path,
     canvas: (u32, u32),
@@ -73,7 +73,7 @@ fn prepare_manual(
     browser: Option<std::path::PathBuf>,
 ) -> Result<ClipGraphics> {
     let mut omissions = Vec::new();
-    let (renderer, mut schedule) = prepare_scene_budgeted(
+    let (renderer, mut schedule, animations) = prepare_scene_budgeted(
         &Value::Array(vec![data.clone()]),
         root,
         super::super::SceneRequest {
@@ -108,18 +108,26 @@ fn prepare_manual(
                 as u64,
             ..Transition::default()
         };
+        let layer_spec = layer.spec;
+        let resource = layer.resource.clone();
         schedule = ClipSchedule::compile(
             i64::MAX / 4,
             &[Event {
                 at_us: 0,
                 action: Action::Take {
-                    layer: layer.spec,
+                    layer: layer_spec,
                     transition,
                 },
             }],
-            std::slice::from_ref(&layer.resource),
+            std::slice::from_ref(&resource),
             Limits::default(),
         )?;
+        // The rebuilt schedule replaces the compiled one, so the animation
+        // prepared for this layer (including injected text scroll) must be
+        // re-applied here.
+        if let Some((_, animation)) = animations.iter().find(|(id, _)| *id == layer_spec.id) {
+            schedule = schedule.with_animation(layer_spec.id, *animation);
+        }
     }
 
     Ok(ClipGraphics::new(renderer, schedule))

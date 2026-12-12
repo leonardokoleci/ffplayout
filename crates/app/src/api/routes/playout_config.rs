@@ -92,6 +92,8 @@ pub enum ConfigUpdateScope {
     Ingest,
     Logo,
     GraphicsCache,
+    GraphicsAutomation,
+    EpgRules,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -178,6 +180,7 @@ fn requires_playout_restart(current: &PlayoutConfig, updated: &PlayoutConfig) ->
         config.remove("mail");
         config.remove("notification");
         config.remove("ingest");
+        config.remove("epg_rules");
         if let Some(logging) = config
             .get_mut("logging")
             .and_then(serde_json::Value::as_object_mut)
@@ -197,6 +200,7 @@ fn requires_playout_restart(current: &PlayoutConfig, updated: &PlayoutConfig) ->
                 "logo_position",
                 "logo_high_quality",
                 "graphics_cache_mib",
+                "graphics_automation",
             ] {
                 processing.remove(key);
             }
@@ -413,6 +417,16 @@ pub async fn update_playout_config(
         scoped.processing.graphics_browser = data.processing.graphics_browser.clone();
         data = scoped;
     }
+    if query.scope == Some(ConfigUpdateScope::GraphicsAutomation) {
+        let mut scoped = config.clone();
+        scoped.graphics_automation = data.graphics_automation.clone();
+        data = scoped;
+    }
+    if query.scope == Some(ConfigUpdateScope::EpgRules) {
+        let mut scoped = config.clone();
+        scoped.epg_rules = data.epg_rules.clone();
+        data = scoped;
+    }
     if data
         .processing
         .graphics_browser
@@ -426,6 +440,9 @@ pub async fn update_playout_config(
             "Animation cache must be within 32..1024 MiB".into(),
         ));
     }
+    crate::player::graphics::automation::validate(&data.graphics_automation)
+        .map_err(ServiceError::BadRequest)?;
+    crate::utils::epg::validate(&data.epg_rules).map_err(ServiceError::BadRequest)?;
     let config_id = config.general.id;
 
     // Configured media paths are absolute; they are used exactly as given.
@@ -460,11 +477,6 @@ pub async fn update_playout_config(
         }
         .validate(canvas)
         .map_err(|error| ServiceError::BadRequest(format!("Invalid logo layout: {error:#}")))?;
-    }
-    if let Some(preset_id) = data.text.preset_id {
-        handles::select_preset(&state.pool, id, preset_id)
-            .await
-            .map_err(|_| ServiceError::BadRequest("invalid text preset".to_string()))?;
     }
     data.processing
         .hls_subtitle()
@@ -695,7 +707,12 @@ pub async fn update_playout_config(
     if !ingest_only
         && !matches!(
             query.scope,
-            Some(ConfigUpdateScope::Logo | ConfigUpdateScope::GraphicsCache)
+            Some(
+                ConfigUpdateScope::Logo
+                    | ConfigUpdateScope::GraphicsCache
+                    | ConfigUpdateScope::GraphicsAutomation
+                    | ConfigUpdateScope::EpgRules,
+            )
         )
         && running_config.is_some()
     {
@@ -920,6 +937,23 @@ mod tests {
 
     use super::{requires_playout_restart, running_listener_port_in_use};
     use crate::utils::config::{LiveInput, PlayoutConfig};
+
+    #[test]
+    fn epg_rule_changes_do_not_restart_playout() {
+        let current = PlayoutConfig::default();
+        let mut updated = current.clone();
+        updated.epg_rules.enable = !current.epg_rules.enable;
+        updated.epg_rules.rules.push(crate::utils::config::EpgRule {
+            id: "music".into(),
+            enabled: true,
+            matcher: crate::utils::config::EpgRuleMatch {
+                field: crate::utils::config::EpgRuleField::Path,
+                pattern: "Muzik_Shqiptare".into(),
+            },
+            title: "Muzik Shqiptare".into(),
+        });
+        assert!(!requires_playout_restart(&current, &updated));
+    }
 
     #[test]
     fn graphics_quality_and_cache_changes_do_not_restart_playout() {

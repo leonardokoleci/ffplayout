@@ -98,7 +98,7 @@ export const usePlaylist = defineStore('playlist', {
             this.playoutIsRunning = true
             this.current = item.media
             this.currentIndex = item.index
-            this.elapsedSec = item.elapsed
+            this.elapsedSec = Math.max(0, item.elapsed ?? 0)
             this.ingestRuns = item.ingest
             this.ingestInputs = item.ingest_inputs ?? []
             this.ingestListenerId = item.ingest ? (item.ingest_listener_id ?? null) : null
@@ -107,7 +107,8 @@ export const usePlaylist = defineStore('playlist', {
             this.audioLevel = item.audio ?? null
             this.shift = item.shift
 
-            this.progressValue = (this.elapsedSec * 100) / this.current.out
+            const duration = Math.max(0, (this.current.out ?? 0) - (this.current.in ?? 0))
+            this.progressValue = duration > 0 ? Math.min(100, Math.max(0, (this.elapsedSec / duration) * 100)) : 0
         },
     },
 })

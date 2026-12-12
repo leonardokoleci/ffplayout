@@ -4,9 +4,9 @@ import { cloneDeep } from 'es-toolkit/object'
 import { useI18n } from 'vue-i18n'
 import { validateGraphicEvents, type GraphicEvent } from '@/composables/playlistGraphics'
 import type { BrowserLoader } from '@/composables/fileBrowser'
+import GraphicLayoutStudio from './GraphicLayoutStudio.vue'
 import PlaylistGraphicsEditor from './PlaylistGraphicsEditor.vue'
 
-/** Add / edit dialog for one layer. Position and size are set in the stage, not here. */
 const props = defineProps<{
     show: boolean
     title: string
@@ -44,31 +44,53 @@ watch(
     { immediate: true, flush: 'post' },
 )
 
+function patchSettings(value: Partial<GraphicEvent>) {
+    if (!draft.value.length) return
+    draft.value = [{ ...draft.value[0], ...value }]
+}
+
 function submit(action: 'save' | 'take') {
-    emit('save', { action, name: name.value, settings: draft.value[0] })
+    const settings = { ...draft.value[0] }
+    // The phase track replaces the legacy fade/hold fields when a layer is edited.
+    delete settings.fade_in
+    delete settings.hold
+    delete settings.duration
+    delete settings.fade_out
+    emit('save', { action, name: name.value, settings })
 }
 </script>
 
 <template>
     <dialog ref="dialog" class="modal" @close="show && emit('close')" @cancel.prevent="emit('close')">
-        <div class="modal-box w-11/12 max-w-3xl">
+        <div class="modal-box w-11/12 max-w-5xl">
             <h3 class="font-bold text-lg mb-2">{{ title }}</h3>
             <fieldset v-if="show && draft.length" :disabled="busy" class="min-w-0">
                 <label class="fieldset">
                     <span>{{ t('graphicsPage.layerName') }}</span>
                     <input v-model="name" maxlength="200" class="input input-sm w-full" />
                 </label>
-                <PlaylistGraphicsEditor
-                    v-model="draft"
-                    :channel="channel"
-                    :canvas-override="canvas"
-                    :load="load"
-                    :duration="31536000"
-                    manual
-                    embedded
-                    hide-position-editor
-                    :fixed-layer="fixedLayer"
-                />
+                <div class="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem] items-start">
+                    <PlaylistGraphicsEditor
+                        v-model="draft"
+                        :channel="channel"
+                        :canvas-override="canvas"
+                        :load="load"
+                        :duration="31536000"
+                        manual
+                        embedded
+                        hide-position-editor
+                        hide-geometry
+                        :fixed-layer="fixedLayer"
+                    />
+                    <GraphicLayoutStudio
+                        v-if="draft.length"
+                        :settings="draft[0]"
+                        :channel="channel"
+                        :canvas="canvas"
+                        :disabled="busy"
+                        @patch="patchSettings"
+                    />
+                </div>
                 <p class="text-xs text-base-content/70 mb-3">{{ t('graphicsPage.saveHelp') }}</p>
             </fieldset>
             <div class="modal-action">

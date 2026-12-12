@@ -12,7 +12,7 @@ import 'dayjs/locale/ru'
 
 import VirtualList from 'vue-virtual-sortable'
 
-import { ref, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useWindowSize } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
@@ -24,6 +24,7 @@ dayjs.extend(utc)
 
 import { stringFormatter } from '@/composables/helper'
 import { flashRows } from '@/composables/rowFlash'
+import { useSelectionScope } from '@/composables/selectionScope'
 import {
     MEDIA_DRAG_TYPE,
     RUNDOWN_ROW_DRAG_TYPE,
@@ -34,8 +35,9 @@ import {
 } from '@/composables/multiDragGhost'
 import { useConfig } from '@/stores/config'
 import { useIndex } from '@/stores/index'
-import { useMedia } from '@/stores/media'
+import { browseFileSource, useMedia } from '@/stores/media'
 import { useRundown, type RundownItemView } from '@/stores/rundown'
+import { matchRundownItem, rundownColorClass } from '@/composables/rundownFilter'
 
 const { t } = useI18n()
 const { width } = useWindowSize({ initialWidth: 800 })
@@ -43,6 +45,7 @@ const configStore = useConfig()
 const indexStore = useIndex()
 const mediaStore = useMedia()
 const rundownStore = useRundown()
+const { scope: selectionScope, setScope } = useSelectionScope()
 const { secToHMS, filename } = stringFormatter()
 const { i } = storeToRefs(useConfig())
 
@@ -58,7 +61,17 @@ function playTime(item: RundownItem) {
     return secToHMS(item.out - item.in)
 }
 
-defineProps({
+function endsAt(item: RundownItem) {
+    return dayjs(item.end_epoch * 1000)
+        .tz(configStore.timezone)
+        .format('HH:mm:ss')
+}
+
+function colorTitle(color: string) {
+    return t(`player.color${color.charAt(0).toUpperCase()}${color.slice(1)}`)
+}
+
+const props = defineProps({
     editItem: {
         type: Function,
         default() {
@@ -71,12 +84,35 @@ defineProps({
             return ''
         },
     },
+    search: {
+        type: String,
+        default: '',
+    },
+    colorFilter: {
+        type: String,
+        default: '',
+    },
+    follow: {
+        type: Boolean,
+        default: false,
+    },
 })
 
+// Row visibility under the toolbar search box and color filter. Hidden rows
+// keep their list index, so drag anchors, drop indices and scrollToIndex all
+// stay aligned with the store order.
+const rowVisible = computed(() =>
+    rundownStore.items.map((item) => matchRundownItem(item, props.search, props.colorFilter)),
+)
+const visibleCount = computed(() => rowVisible.value.filter(Boolean).length)
+const filtering = computed(() => props.search.trim() !== '' || props.colorFilter !== '')
+
 onMounted(() => {
+    setScope('rundown')
     window.addEventListener('keydown', onRundownKeydown)
+
     setTimeout(() => {
-        rundownStore.fetchQueue()
+        void rundownStore.fetchQueue()
     }, 150)
 })
 
@@ -100,6 +136,32 @@ defineExpose({
     scrollTo,
 })
 
+// Follow the live item, but only while the operator asked for it: enabling
+// the toolbar toggle jumps to the live row right away, and every cursor move
+// (auto-advance, jump) keeps it in view. Off by default, so the queue never
+// scrolls away from what the operator is reading. Row drags suspend it.
+let dragging = false
+
+function scrollToHead() {
+    const index = rundownStore.headIndex
+
+    if (index >= 0) void nextTick(() => scrollTo(index))
+}
+
+watch(
+    () => rundownStore.headItemId,
+    () => {
+        if (props.follow && !dragging) scrollToHead()
+    },
+)
+
+watch(
+    () => props.follow,
+    (enabled) => {
+        if (enabled) scrollToHead()
+    },
+)
+
 // Anchors the shift-range selection to the last row pressed without modifiers.
 const selectedUids = ref<string[]>([])
 let selectionAnchorUid = ''
@@ -112,6 +174,8 @@ function selectRundownRow(index: number, event: MouseEvent) {
     if (event.button !== 0) return
 
     if ((event.target as HTMLElement).closest('button, input')) return
+
+    setScope('rundown')
 
     const item = rundownStore.items[index]
 
@@ -164,17 +228,15 @@ function onRowClick(index: number) {
 }
 
 async function deleteSelectedRows() {
-    const uids = new Set(selectedUids.value)
+    const ids = rundownStore.items.filter((item) => selectedUids.value.includes(item.uid)).map((item) => item.id)
 
-    for (const row of rundownStore.items.filter((item) => uids.has(item.uid))) {
-        try {
-            await rundownStore.deleteItem(row.id)
-        } catch (error) {
-            indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
-            await rundownStore.fetchQueue()
+    try {
+        await rundownStore.deleteItems(ids)
+    } catch (error) {
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
+        await rundownStore.fetchQueue()
 
-            return
-        }
+        return
     }
 
     selectedUids.value = []
@@ -184,23 +246,84 @@ async function deleteSelectedRows() {
 function onRundownKeydown(event: KeyboardEvent) {
     const target = event.target as HTMLElement | null
 
-    if (target?.closest('input, textarea, select, [contenteditable]')) return
+    if (target?.closest('input, textarea, select, [contenteditable], button')) return
+
+    // Keyboard shortcuts only act on the list the user last clicked, so the
+    // media browser and the rundown do not fight over them.
+    if (selectionScope.value !== 'rundown') return
+
+    if (event.key === 'Escape') {
+        selectedUids.value = []
+        selectionAnchorUid = ''
+
+        return
+    }
 
     if (event.ctrlKey || event.metaKey) {
         const key = event.key.toLowerCase()
 
-        if (key === 'c' && copySelected()) {
+        if (key === 'a' && rundownStore.items.length) {
+            event.preventDefault()
+            selectionAnchorUid = rundownStore.items.at(-1)?.uid ?? ''
+            selectedUids.value = rundownStore.items.map((entry) => entry.uid)
+        } else if (key === 'c' && copySelected()) {
             event.preventDefault()
         } else if (key === 'x' && cutSelected()) {
             event.preventDefault()
         } else if (key === 'v' && clipboardItems.value.length) {
             event.preventDefault()
-            void pasteClipboard()
+            void insertCopies(clipboardItems.value, true)
+        } else if (key === 'd' && selectedUids.value.length) {
+            event.preventDefault()
+            const rows = rundownStore.items.filter((item) => selectedUids.value.includes(item.uid))
+
+            void insertCopies(rows, false)
         }
+    } else if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        moveSelection(-1)
+    } else if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        moveSelection(1)
+    } else if (event.key === 'Enter') {
+        event.preventDefault()
+        takeSelectedRow()
     } else if (event.key === 'Delete' && selectedUids.value.length) {
         deleteSelectedRows()
         event.preventDefault()
     }
+}
+
+// Move the single-row selection to the next visible row in the given
+// direction, skipping rows hidden by the current filter.
+function moveSelection(step: number) {
+    const visible = rowVisible.value
+
+    if (!visible.some(Boolean)) return
+
+    const anchorIndex = rundownStore.items.findIndex((entry) => entry.uid === selectionAnchorUid)
+    let index = anchorIndex >= 0 ? anchorIndex : step > 0 ? -1 : visible.length
+
+    do {
+        index += step
+    } while (index >= 0 && index < visible.length && !visible[index])
+
+    if (index < 0 || index >= visible.length) return
+
+    const item = rundownStore.items[index]
+
+    selectionAnchorUid = item.uid
+    selectedUids.value = [item.uid]
+    scrollTo(index)
+}
+
+// Take the selected row: jump the playout cursor to it.
+function takeSelectedRow() {
+    const item = rundownStore.items.find((entry) => entry.uid === selectionAnchorUid)
+
+    if (!item || item.id === rundownStore.headItemId) return
+
+    void jumpTo(item)
 }
 
 // Clipboard for copy/cut/paste of selected rows. Rows are recreated on the
@@ -228,14 +351,14 @@ function cutSelected(): boolean {
     return true
 }
 
-async function pasteClipboard() {
-    const items = clipboardItems.value
+// Recreate the given rows server-side: a paste inserts the clipboard, the
+// duplicate action (Ctrl+D) a snapshot of the selection. The anchor is the
+// last selected row, resolved against the refreshed queue after every insert
+// so chained rows land in order. `finishCut` empties the clipboard after a
+// cut was pasted.
+async function insertCopies(rows: RundownItemView[], finishCut: boolean) {
+    if (!rows.length) return
 
-    if (!items.length) return
-
-    // Paste after the last selected row, or append at the end. The anchor
-    // is a row uid resolved against the refreshed queue, so each pasted
-    // item lands right behind the previous one.
     let anchorUid: string | null = null
     let anchorAtEnd = true
     const freshUids: string[] = []
@@ -252,7 +375,7 @@ async function pasteClipboard() {
     }
 
     try {
-        for (const item of items) {
+        for (const item of rows) {
             const after = anchorAtEnd
                 ? null
                 : (rundownStore.items.find((entry) => entry.uid === anchorUid)?.position ?? -1)
@@ -261,13 +384,17 @@ async function pasteClipboard() {
 
             await rundownStore.addItem({
                 source: item.source,
-                in: item.in,
+                // The backend payload names the in point "seek"; sending the
+                // row's "in" as-is would silently drop the trim point.
+                seek: item.in,
                 out: item.out,
                 duration: item.duration,
                 title: item.title,
                 ad: item.ad,
                 custom_filter: item.custom_filter,
                 audio: item.audio,
+                note: item.note ?? undefined,
+                color: item.color ?? undefined,
                 after_position: after,
             })
 
@@ -288,7 +415,7 @@ async function pasteClipboard() {
         await rundownStore.fetchQueue()
     }
 
-    if (clipboardMode.value === 'cut') {
+    if (finishCut && clipboardMode.value === 'cut') {
         clipboardItems.value = []
         clipboardMode.value = ''
     }
@@ -315,6 +442,8 @@ function draggedRows(item: RundownItemView) {
 // Same native HTML5 drag flow as the media browsers: the badge must be in
 // the DOM before the browser snapshots the drag image.
 function handleRowDragStart(event: DragEvent, item: RundownItemView) {
+    dragging = true
+
     const selection = draggedRows(item)
 
     // Only a drag that carries the whole selection gets the count badge.
@@ -323,6 +452,7 @@ function handleRowDragStart(event: DragEvent, item: RundownItemView) {
 }
 
 function handleRowDragEnd() {
+    dragging = false
     stopDragScroll()
     clearDropHint()
 }
@@ -370,43 +500,30 @@ function onNativeDragLeave(event: DragEvent) {
 }
 
 async function insertSources(sources: any[], index: number) {
-    // Anchor row for the first insert; later inserts chain onto the row
-    // inserted before them. Every mutation can renumber positions, so the
-    // anchor is stored as a row uid and resolved against the refreshed
-    // queue before each insert instead of keeping a stale position. A drop
-    // below the last row has no anchor row, which appends at the end.
-    let anchorUid: string | null = index > 0 ? (rundownStore.items[index - 1]?.uid ?? null) : null
-    let anchorAtEnd = index >= rundownStore.items.length
-    const freshUids: string[] = []
+    // The whole block is inserted in one request, landing consecutively
+    // after the row before the drop point (-1 prepends, null appends at
+    // the end when the drop is below the last row).
+    const anchorAtEnd = index >= rundownStore.items.length
+    const after = anchorAtEnd ? null : (rundownStore.items[index - 1]?.position ?? -1)
 
-    for (const file of sources) {
-        const after = anchorAtEnd ? null : (rundownStore.items.find((entry) => entry.uid === anchorUid)?.position ?? -1)
+    const payloads = sources.map((file) => ({
+        source: file.source ?? browseFileSource(mediaStore.folderTree.source, file.name),
+        out: file.duration || undefined,
+        duration: file.duration || undefined,
+    }))
 
-        const sourcePath = file.source ?? `${mediaStore.folderTree.source}/${file.name}`.replace(/\\/g, '/')
+    const knownIds = new Set(rundownStore.items.map((entry) => entry.id))
 
-        const knownIds = new Set(rundownStore.items.map((entry) => entry.id))
+    try {
+        await rundownStore.addItems(payloads, after)
+    } catch (error) {
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
+        await rundownStore.fetchQueue()
 
-        await rundownStore.addItem({
-            source: sourcePath,
-            after_position: after,
-            out: file.duration || undefined,
-            duration: file.duration || undefined,
-        })
-
-        // The next file lands right after the one just inserted; identify
-        // it in the refreshed queue as the item the queue did not have yet.
-        const fresh = rundownStore.items.find((entry) => !knownIds.has(entry.id))
-
-        if (fresh) {
-            anchorUid = fresh.uid
-            anchorAtEnd = false
-            freshUids.push(fresh.uid)
-        } else {
-            anchorAtEnd = true
-        }
+        return
     }
 
-    flashRows(freshUids)
+    flashRows(rundownStore.items.filter((entry) => !knownIds.has(entry.id)).map((entry) => entry.uid))
 }
 
 // Move the dragged rows to the pointer position on the server, keeping
@@ -475,11 +592,15 @@ async function onNativeDrop(event: DragEvent) {
 
     if (item.uid !== undefined) return
 
-    // A drag that starts on a selected row carries the whole selection.
+    // A drag that starts on a selected row carries the whole selection:
+    // either in the payload (search results) or via the store selection
+    // (folder listing).
     const multiSelect = mediaStore.selectedFiles.length > 1 && mediaStore.selectedFiles.includes(item.name)
-    const sources = multiSelect
-        ? mediaStore.folderTree.files.filter((file: any) => mediaStore.selectedFiles.includes(file.name))
-        : [item]
+    const sources =
+        item.ffplayout_selection ??
+        (multiSelect
+            ? mediaStore.folderTree.files.filter((file: any) => mediaStore.selectedFiles.includes(file.name))
+            : [item])
 
     try {
         await insertSources(sources, nativeDropIndex(event, rundownStore.items))
@@ -588,6 +709,12 @@ async function jumpTo(item: RundownItem) {
                             <i class="bi-box-arrow-in-down" />
                         </div>
                     </div>
+                    <div
+                        v-else-if="filtering && visibleCount === 0"
+                        class="relative py-8 text-center text-base-content/60"
+                    >
+                        {{ t('player.noMatches') }}
+                    </div>
                 </template>
                 <template #item="{ item, index }">
                     <li
@@ -600,6 +727,7 @@ async function jumpTo(item: RundownItem) {
                             'bg-warning/40!': selectedUids.includes(item.uid),
                             'text-base-content/60': item.played,
                             'text-base-content/40': item.ad,
+                            'hidden!': !rowVisible[index],
                         }"
                         @dragstart="handleRowDragStart($event, item)"
                         @dragend="handleRowDragEnd"
@@ -609,16 +737,24 @@ async function jumpTo(item: RundownItem) {
                         <div class="px-3 text-left">
                             {{ beginTime(item) }}
                         </div>
-                        <div
-                            class="flex items-center gap-1 text-left truncate"
-                            :class="{ 'handle cursor-grab': width > 768 }"
-                        >
-                            <span class="truncate">{{ item.title || filename(item.source) }}</span>
-                            <i
-                                v-if="item.audio"
-                                class="bi-music-note-beamed shrink-0"
-                                :title="`${t('player.audio')}: ${filename(item.audio)}`"
-                            />
+                        <div class="text-left min-w-0" :class="{ 'handle cursor-grab': width > 768 }">
+                            <div class="flex items-center gap-1 min-w-0">
+                                <i
+                                    v-if="item.color"
+                                    class="bi-circle-fill shrink-0"
+                                    :class="rundownColorClass(item.color)"
+                                    :title="colorTitle(item.color)"
+                                />
+                                <span class="truncate">{{ item.title || filename(item.source) }}</span>
+                                <i
+                                    v-if="item.audio"
+                                    class="bi-music-note-beamed shrink-0"
+                                    :title="`${t('player.audio')}: ${filename(item.audio)}`"
+                                />
+                            </div>
+                            <div v-if="item.note" class="truncate text-xs text-base-content/60">
+                                {{ item.note }}
+                            </div>
                         </div>
                         <div class="text-center hover:text-base-content/70">
                             <button class="cursor-pointer" @click="preview(item.source)">
@@ -641,7 +777,11 @@ async function jumpTo(item: RundownItem) {
                             >
                                 <i class="bi-box-arrow-in-right" />
                             </button>
-                            <i v-else class="bi-broadcast text-lime-600" :title="t('player.onAir')" />
+                            <i
+                                v-else
+                                class="bi-broadcast text-lime-600"
+                                :title="`${t('player.onAir')} · ${t('player.endsAt')} ${endsAt(item)}`"
+                            />
                         </div>
                         <div class="text-center hover:text-base-content/70">
                             <button class="cursor-pointer" @click="editItem(item.id)">

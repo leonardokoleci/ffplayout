@@ -34,6 +34,8 @@ import {
     updateDragScroll,
 } from '@/composables/multiDragGhost'
 import { authFetch } from '@/composables/authFetch'
+import { useSelectionScope } from '@/composables/selectionScope'
+import { browseFileSource } from '@/stores/media'
 import { useConfig } from '@/stores/config'
 import { useMedia } from '@/stores/media'
 import { usePlaylist } from '@/stores/playlist'
@@ -43,6 +45,7 @@ const { width } = useWindowSize({ initialWidth: 800 })
 const configStore = useConfig()
 const mediaStore = useMedia()
 const playlistStore = usePlaylist()
+const { scope: selectionScope, setScope } = useSelectionScope()
 const { secToHMS, filename, secondsToTime } = stringFormatter()
 const { processPlaylist, genUID } = playlistOperations()
 
@@ -163,6 +166,8 @@ function selectPlaylistRow(index: number, event: MouseEvent) {
     if (event.button !== 0) return
 
     if ((event.target as HTMLElement).closest('button, input')) return
+
+    setScope('playlist')
 
     const item = playlistStore.playlist[index]
 
@@ -297,8 +302,27 @@ function onPlaylistKeydown(event: KeyboardEvent) {
 
     if (target?.closest('input, textarea, select, [contenteditable]')) return
 
+    // Keyboard shortcuts only act on the list the user last clicked, so the
+    // media browser and the playlist do not fight over them.
+    if (selectionScope.value !== 'playlist') return
+
+    if (event.key === 'Escape') {
+        clearPlaylistSelection()
+
+        return
+    }
+
     if (event.ctrlKey || event.metaKey) {
         const key = event.key.toLowerCase()
+
+        if (key === 'a' && playlistStore.playlist.length) {
+            event.preventDefault()
+            selectionAnchorUid = playlistStore.playlist.at(-1)?.uid ?? ''
+            playlistStore.selectedUids = playlistStore.playlist.map((entry) => entry.uid)
+
+            return
+        }
+
         const action = key === 'c' ? copySelected : key === 'x' ? cutSelected : key === 'v' ? pasteClipboard : null
 
         if (action && action()) {
@@ -312,6 +336,7 @@ function onPlaylistKeydown(event: KeyboardEvent) {
 }
 
 onMounted(() => {
+    setScope('playlist')
     window.addEventListener('keydown', onPlaylistKeydown)
 })
 
@@ -408,7 +433,7 @@ function mediaObjectsFrom(sources: any[]) {
     return sources.map((file: any) => ({
         uid: genUID(),
         begin: 0,
-        source: file.source ?? `${mediaStore.folderTree.source}/${file.name}`.replace(/\\/g, '/'),
+        source: file.source ?? browseFileSource(mediaStore.folderTree.source, file.name),
         in: 0,
         out: file.duration || 10,
         duration: file.duration || 10,
@@ -439,11 +464,15 @@ function onNativeDrop(event: DragEvent) {
 
     if (item.uid !== undefined) return
 
-    // A drag that starts on a selected row carries the whole selection.
+    // A drag that starts on a selected row carries the whole selection:
+    // either in the payload (search results) or via the store selection
+    // (folder listing).
     const multiSelect = mediaStore.selectedFiles.length > 1 && mediaStore.selectedFiles.includes(item.name)
-    const sources = multiSelect
-        ? mediaStore.folderTree.files.filter((file: any) => mediaStore.selectedFiles.includes(file.name))
-        : [item]
+    const sources =
+        item.ffplayout_selection ??
+        (multiSelect
+            ? mediaStore.folderTree.files.filter((file: any) => mediaStore.selectedFiles.includes(file.name))
+            : [item])
 
     const index = nativeDropIndex(event, playlistStore.playlist)
     const mediaObjects = mediaObjectsFrom(sources)

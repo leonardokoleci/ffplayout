@@ -33,7 +33,6 @@ mod graphics;
 mod log;
 mod playlist;
 mod playout_config;
-mod presets;
 mod program;
 mod public;
 mod rundown;
@@ -45,11 +44,13 @@ pub use channel::*;
 pub use control::*;
 pub use file::*;
 pub use global::*;
-pub use graphics::{graphics_command, graphics_status};
+pub use graphics::{
+    automation_preview, delete_graphics_template, download_graphics_template, get_font_families,
+    get_graphics_templates, graphics_command, graphics_status, save_graphics_template,
+};
 pub use log::*;
 pub use playlist::*;
 pub use playout_config::*;
-pub use presets::*;
 pub use program::*;
 pub use public::*;
 pub use rundown::*;

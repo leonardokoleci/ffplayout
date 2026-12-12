@@ -9,6 +9,7 @@ use chrono::NaiveTime;
 use chrono_tz::Tz;
 use flexi_logger::Level;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{Pool, Sqlite};
 use tokio::{fs, io::AsyncReadExt};
 use ts_rs::TS;
@@ -191,8 +192,11 @@ pub struct PlayoutConfig {
     pub ingest: Ingest,
     pub playlist: Playlist,
     pub storage: Storage,
-    pub text: Text,
     pub task: Task,
+    #[serde(default)]
+    pub graphics_automation: GraphicsAutomation,
+    #[serde(default)]
+    pub epg_rules: EpgRules,
     pub recording: Recording,
     #[serde(alias = "out")]
     pub output: Output,
@@ -960,24 +964,6 @@ impl Storage {
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize, TS)]
 #[ts(export, export_to = "playout_config.d.ts")]
-pub struct Text {
-    pub preset_id: Option<i32>,
-    #[ts(skip)]
-    #[serde(skip_serializing, skip_deserializing)]
-    pub preset: Option<models::TextPreset>,
-}
-
-impl Text {
-    fn new(config: &models::Configuration, preset: Option<models::TextPreset>) -> Self {
-        Self {
-            preset_id: config.text_preset_id,
-            preset,
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Deserialize, Serialize, TS)]
-#[ts(export, export_to = "playout_config.d.ts")]
 pub struct Task {
     pub enable: bool,
     pub path: PathBuf,
@@ -988,6 +974,119 @@ impl Task {
         Self {
             enable: config.task_enable,
             path: PathBuf::from(config.task_path.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(default)]
+pub struct GraphicsAutomation {
+    pub enable: bool,
+    pub rules: Vec<GraphicsAutomationRule>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(default)]
+pub struct GraphicsAutomationRule {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    pub matcher: GraphicsAutomationMatch,
+    #[ts(type = "Array<unknown>")]
+    pub graphics: Vec<Value>,
+}
+
+impl GraphicsAutomationRule {
+    pub(crate) fn pattern(&self) -> &str {
+        &self.matcher.pattern
+    }
+
+    pub(crate) fn regex(&self) -> Result<fancy_regex::Regex, Box<fancy_regex::Error>> {
+        fancy_regex::Regex::new(self.pattern()).map_err(Box::new)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(default)]
+pub struct GraphicsAutomationMatch {
+    pub field: GraphicsAutomationField,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, TS, PartialEq, Eq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsAutomationField {
+    #[default]
+    Basename,
+    Path,
+    Title,
+    Ad,
+}
+
+impl GraphicsAutomation {
+    pub(crate) fn from_record(record: &models::Configuration) -> Self {
+        match serde_json::from_str(&record.processing_graphics_automation) {
+            Ok(automation) => automation,
+            Err(error) => {
+                log::warn!(target: "config", "Invalid graphics automation config: {error}");
+                Self::default()
+            }
+        }
+    }
+}
+
+/// Per-channel EPG grouping rules. These are export-only: consecutive media
+/// items matching the same enabled rule are collapsed into one programme with
+/// the rule title (see the EPG export in the player).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(default)]
+pub struct EpgRules {
+    pub enable: bool,
+    pub rules: Vec<EpgRule>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(default)]
+pub struct EpgRule {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    pub matcher: EpgRuleMatch,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(default)]
+pub struct EpgRuleMatch {
+    pub field: EpgRuleField,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, TS, PartialEq, Eq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum EpgRuleField {
+    #[default]
+    Basename,
+    Path,
+    Title,
+}
+
+impl EpgRules {
+    pub(crate) fn from_record(record: &models::Configuration) -> Self {
+        match serde_json::from_str(&record.processing_epg_rules) {
+            Ok(rules) => rules,
+            Err(error) => {
+                log::warn!(target: "config", "Invalid EPG rules config: {error}");
+                Self::default()
+            }
         }
     }
 }
@@ -1617,10 +1716,6 @@ impl PlayoutConfig {
         }
 
         let channel = Channel::new(&global, channel);
-        let text_preset = match config.text_preset_id {
-            Some(id) => Some(handles::select_preset(pool, channel_id, id).await?),
-            None => None,
-        };
         let general = General::new(&config);
         let mail = Mail::new(&global, &config);
         let notification = Notification::new(&global, &config);
@@ -1630,8 +1725,9 @@ impl PlayoutConfig {
         let listeners = handles::select_live_inputs(pool, config.id).await?;
         let ingest = Ingest { listeners };
         let mut playlist = Playlist::new(&config);
-        let text = Text::new(&config, text_preset);
         let task = Task::new(&config);
+        let graphics_automation = GraphicsAutomation::from_record(&config);
+        let epg_rules = EpgRules::from_record(&config);
         let recording = Recording::new(&recording_config);
         let additional_outputs = if output_id.is_some() {
             Vec::new()
@@ -1689,8 +1785,9 @@ impl PlayoutConfig {
             ingest,
             playlist,
             storage,
-            text,
             task,
+            graphics_automation,
+            epg_rules,
             recording,
             output,
             outputs: additional_outputs,

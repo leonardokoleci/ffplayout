@@ -6,7 +6,7 @@ use std::{
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::MetadataExt;
 
-use async_walkdir::WalkDir;
+use async_walkdir::{Filtering, WalkDir};
 use axum::extract::Multipart;
 use lexical_sort::{PathSort, natural_lexical_cmp};
 use log::*;
@@ -79,8 +79,18 @@ pub async fn drives() -> Vec<String> {
     }
 }
 
+/// Upper bound for recursive search results, so a broad term on a large
+/// tree cannot produce an endless response or stall the request.
+const MAX_SEARCH_RESULTS: usize = 500;
+
 impl LocalStorage {
     pub async fn browser(&self, path_obj: &PathObject) -> Result<PathObject, ServiceError> {
+        let term = path_obj.search.trim();
+
+        if !term.is_empty() {
+            return self.search(term, &path_obj.source).await;
+        }
+
         let (path, parent, path_component) =
             norm_abs_path(&self.root.read().await, &path_obj.source)?;
         let mut parent_folders = vec![];
@@ -217,6 +227,92 @@ impl LocalStorage {
 
         obj.folders = Some(folders);
         obj.files = Some(media_files);
+
+        Ok(obj)
+    }
+
+    /// Recursive, case-insensitive name search below the source path.
+    /// Results are browse sources: paths inside the storage root stay
+    /// relative, absolute paths outside use forward slashes. Durations are
+    /// not probed, so a broad search stays fast; the frontend fills them in
+    /// when a result is dropped into a playlist.
+    pub async fn search(&self, term: &str, source: &str) -> Result<PathObject, ServiceError> {
+        // Matching is case-insensitive and ignores surrounding whitespace,
+        // regardless of who calls the search.
+        let term = term.trim().to_lowercase();
+
+        let root = self.root.read().await.clone();
+        let (path, parent, path_component) = norm_abs_path(&root, source)?;
+
+        let mut obj = PathObject::new(path_component, Some(parent));
+        obj.with_duration = false;
+
+        let mut folders = vec![];
+        let mut files = vec![];
+        let mut entries = WalkDir::new(&path).filter(|entry| async move {
+            // Hidden and protected directories are neither results nor
+            // traversed.
+            if let Ok(file_type) = entry.file_type().await
+                && file_type.is_dir()
+                && (entry.file_name().to_string_lossy().starts_with('.')
+                    || is_protected_system_path(&entry.path()))
+            {
+                return Filtering::IgnoreDir;
+            }
+
+            Filtering::Continue
+        });
+
+        while folders.len() + files.len() < MAX_SEARCH_RESULTS {
+            let Some(entry) = entries.next().await else {
+                break;
+            };
+            let Ok(entry) = entry else {
+                continue;
+            };
+
+            // The search root itself is never a result.
+            if entry.path() == path || entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(term.as_str())
+            {
+                continue;
+            }
+
+            let entry_path = entry.path().to_path_buf();
+
+            // Absolute forward-slash sources keep search results usable
+            // everywhere: they preview, browse and drop into playlists just
+            // like extra-drive listings.
+            let search_source = entry_path.to_string_lossy().replace('\\', "/");
+
+            if entry
+                .file_type()
+                .await
+                .is_ok_and(|file_type| file_type.is_dir())
+            {
+                folders.push(search_source);
+            } else if let Some(ext) = file_extension(&entry_path)
+                && self.extensions.read().await.contains(&ext.to_lowercase())
+            {
+                files.push(VideoFile {
+                    name: search_source,
+                    duration: 0.0,
+                });
+            }
+        }
+
+        folders.path_sort(natural_lexical_cmp);
+        files.sort_by(|a, b| natural_lexical_cmp(&a.name, &b.name));
+
+        obj.folders = Some(folders);
+        obj.files = Some(files);
 
         Ok(obj)
     }
@@ -545,6 +641,69 @@ async fn copy_and_delete(source: &PathBuf, target: &PathBuf) -> Result<MoveObjec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_finds_files_and_folders_below_the_source() {
+        let base = std::env::temp_dir().join(format!(
+            "ffplayout-storage-search-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let storage = LocalStorage::new(base.clone(), vec!["mp4".to_string()])
+            .await
+            .unwrap();
+        fs::create_dir_all(base.join("shows/season-01"))
+            .await
+            .unwrap();
+        fs::write(base.join("shows/season-01/clip.mp4"), b"x")
+            .await
+            .unwrap();
+        fs::write(base.join("shows/other.mp4"), b"x").await.unwrap();
+        fs::write(base.join("shows/season-01/ignored.txt"), b"x")
+            .await
+            .unwrap();
+
+        let result = storage.search("season", "shows").await.unwrap();
+
+        assert_eq!(
+            result.folders,
+            Some(vec![
+                base.join("shows/season-01")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ])
+        );
+        assert!(result.files.unwrap().is_empty());
+
+        // The match is case-insensitive and results are absolute
+        // forward-slash browse sources.
+        let result = storage.search("CLIP", "").await.unwrap();
+
+        assert_eq!(
+            result.files.map(|files| files
+                .iter()
+                .map(|file| file.name.clone())
+                .collect::<Vec<_>>()),
+            Some(vec![
+                base.join("shows/season-01/clip.mp4")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ])
+        );
+
+        // Files without a browsable extension are not results.
+        let result = storage.search("ignored", "").await.unwrap();
+
+        assert!(result.files.unwrap().is_empty());
+
+        // An empty result set keeps the shape of a folder listing.
+        let result = storage.search("does-not-exist", "shows").await.unwrap();
+
+        assert!(result.folders.unwrap().is_empty());
+        assert!(result.files.unwrap().is_empty());
+
+        fs::remove_dir_all(base).await.unwrap();
+    }
 
     #[tokio::test]
     async fn renames_directory_within_storage() {

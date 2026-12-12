@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use ffmpeg_next::{Error, Packet, Rational, Rescale, codec, format, frame, media};
+use log::warn;
 
 use crate::{
     layout::logo_dimensions,
@@ -15,7 +16,7 @@ use super::{
     auxiliary::AuxiliaryDecoder,
     avif,
     logo::LogoOverlay,
-    preparation::{self, Crop, SourcePreparation},
+    preparation::{self, Crop, ScaleFilter, SourcePreparation},
 };
 
 pub struct SourceFrame {
@@ -33,7 +34,7 @@ pub struct LogoDecoder {
     input: format::context::Input,
     decoder: codec::decoder::Video,
     preparation: SourcePreparation,
-    high_quality: bool,
+    filter: ScaleFilter,
     source_alpha: Option<Alpha>,
     container_alpha: Option<Alpha>,
     container_srgb: bool,
@@ -50,6 +51,7 @@ pub struct LogoDecoder {
     next_us: i64,
     eof: bool,
     pending: Option<(DecodedFrame, i64, i64, LoopDuration)>,
+    warned_about_invalid_data: bool,
 }
 
 impl LogoDecoder {
@@ -123,7 +125,7 @@ impl LogoDecoder {
             input,
             decoder,
             preparation: SourcePreparation::default(),
-            high_quality: true,
+            filter: ScaleFilter::default(),
             source_alpha,
             container_alpha,
             container_srgb,
@@ -140,11 +142,24 @@ impl LogoDecoder {
             next_us: 0,
             eof: false,
             pending: None,
+            warned_about_invalid_data: false,
         })
     }
 
+    pub fn set_scale_filter(&mut self, filter: ScaleFilter) {
+        self.filter = filter;
+    }
+
+    /// Legacy single-switch control kept for the program-logo configuration.
     pub fn set_high_quality(&mut self, high_quality: bool) {
-        self.high_quality = high_quality;
+        self.filter = ScaleFilter::from_quality(high_quality);
+    }
+
+    fn warn_about_invalid_data(&mut self, kind: &str) {
+        if !self.warned_about_invalid_data {
+            warn!("graphics source contains invalid {kind}; skipping it");
+            self.warned_about_invalid_data = true;
+        }
     }
 
     fn decode(
@@ -225,6 +240,7 @@ impl LogoDecoder {
                 }
                 Err(Error::Eof) => return Ok(None),
                 Err(Error::Other { errno }) if errno == ffmpeg_next::ffi::EAGAIN => {}
+                Err(Error::InvalidData) => self.warn_about_invalid_data("frame"),
                 Err(error) => return Err(error.into()),
             }
             if self.eof {
@@ -232,11 +248,21 @@ impl LogoDecoder {
             }
             let mut packet = Packet::empty();
             match packet.read(&mut self.input) {
-                Ok(()) if packet.stream() == self.stream => self.decoder.send_packet(&packet)?,
+                Ok(()) if packet.stream() == self.stream => {
+                    match self.decoder.send_packet(&packet) {
+                        Ok(()) => {}
+                        Err(Error::InvalidData) => self.warn_about_invalid_data("packet"),
+                        Err(error) => return Err(error).context("decoding graphics source"),
+                    }
+                }
                 Ok(()) => {}
                 Err(Error::Eof) => {
                     self.eof = true;
-                    self.decoder.send_eof()?;
+                    match self.decoder.send_eof() {
+                        Ok(()) => {}
+                        Err(Error::InvalidData) => self.warn_about_invalid_data("trailing packet"),
+                        Err(error) => return Err(error).context("finishing graphics source"),
+                    }
                 }
                 Err(error) => return Err(error).context("reading graphics source"),
             }
@@ -283,20 +309,21 @@ impl LogoDecoder {
             .or(self.source_alpha)
             .unwrap_or(Alpha::Straight);
         let prepared = if let Some(crop) = self.crop {
-            self.preparation.prepare_cropped(
+            self.preparation.prepare_cropped_with_filter(
                 &decoded,
                 alpha.as_ref(),
                 mode,
                 self.dimensions,
                 crop,
+                self.filter,
             )?
         } else {
-            self.preparation.prepare_with_quality(
+            self.preparation.prepare_with_filter(
                 &decoded,
                 alpha.as_ref(),
                 mode,
                 self.dimensions,
-                self.high_quality,
+                self.filter,
             )?
         };
 

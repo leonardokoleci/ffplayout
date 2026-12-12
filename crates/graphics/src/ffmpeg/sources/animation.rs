@@ -24,12 +24,12 @@ mod streaming;
 
 use super::decoder::LogoDecoder;
 use super::html::HtmlSource;
-use super::preparation::Crop;
+use super::preparation::{Crop, ScaleFilter};
 use streaming::StreamSource;
 
 #[derive(Clone, Copy)]
 pub struct AnimationOptions {
-    pub high_quality: bool,
+    pub filter: ScaleFilter,
     pub size: Option<(u32, u32)>,
     pub crop: Option<Crop>,
     pub repeat: Repeat,
@@ -147,6 +147,12 @@ impl PreparedSurface {
         }
     }
 
+    pub(in crate::ffmpeg) fn reload(&self) {
+        if let Some(live) = &self.live {
+            live.reload();
+        }
+    }
+
     pub(in crate::ffmpeg) fn stop(&self) {
         if let Some(live) = &self.live {
             return live.stop();
@@ -196,7 +202,7 @@ impl CpuScene {
         );
         let mut input_options = Dictionary::new();
         input_options.set("protocol_whitelist", "file");
-        input_options.set("format_whitelist", "gif,mov,matroska,webm,avi,mpegts");
+        input_options.set("format_whitelist", "gif,mov,mp4,matroska,webm,avi,mpegts");
         let input = format::input_with_dictionary(path, input_options)?;
         let duration_hint = input
             .streams()
@@ -232,7 +238,7 @@ impl CpuScene {
             position: "0:0".into(),
         };
         let mut decoder = LogoDecoder::new(input, style.clone(), 2, 2, options.crop)?;
-        decoder.set_high_quality(options.high_quality);
+        decoder.set_scale_filter(options.filter);
         let mut frames: Vec<(FrameTiming, Arc<OverlayFrame>)> = Vec::new();
         let mut bytes = 0_usize;
         let mut descriptor: Option<SurfaceDescriptor> = None;
@@ -404,7 +410,7 @@ mod tests {
 
     fn options() -> AnimationOptions {
         AnimationOptions {
-            high_quality: true,
+            filter: ScaleFilter::Bilinear,
             size: Some((16, 16)),
             crop: None,
             repeat: Repeat::Forever,
@@ -421,6 +427,7 @@ mod tests {
                     resource: resource.key,
                     z: 0,
                     scope: Scope::default(),
+                    clip: None,
                     canvas: (32, 32),
                     position: (0, 0),
                     opacity: 1.0,
@@ -568,7 +575,7 @@ mod tests {
                     &path("animated-logo.gif"),
                     AnimationOptions {
                         size: Some((2048, 2048)),
-                        high_quality: false,
+                        filter: ScaleFilter::Fast,
                         ..options()
                     },
                     || false,
@@ -677,7 +684,7 @@ mod tests {
                     ResourceKey { id: 1, revision: 1 },
                     &path(name),
                     AnimationOptions {
-                        high_quality: true,
+                        filter: ScaleFilter::Bilinear,
                         repeat: Repeat::Count(NonZeroU32::MIN),
                         ..options()
                     },
@@ -770,7 +777,7 @@ mod tests {
                 ResourceKey { id: 1, revision: 1 },
                 &path("animated-logo.gif"),
                 AnimationOptions {
-                    high_quality: true,
+                    filter: ScaleFilter::Bilinear,
                     repeat: Repeat::default(),
                     ..options()
                 },
@@ -878,7 +885,7 @@ mod tests {
                     ResourceKey { id, revision: id },
                     &path("animated-logo.gif"),
                     AnimationOptions {
-                        high_quality: true,
+                        filter: ScaleFilter::Bilinear,
                         repeat: Repeat::Count(NonZeroU32::new(2).unwrap()),
                         completion,
                         ..options()
@@ -1037,7 +1044,7 @@ mod tests {
                     ResourceKey { id: 1, revision: 1 },
                     &path("animated-logo-video.mkv"),
                     AnimationOptions {
-                        high_quality: true,
+                        filter: ScaleFilter::Bilinear,
                         repeat: Repeat::Count(NonZeroU32::MIN),
                         completion,
                         ..options()
@@ -1157,7 +1164,7 @@ mod tests {
                 ResourceKey { id: 1, revision: 1 },
                 &path("animated-logo-video.mkv"),
                 AnimationOptions {
-                    high_quality: true,
+                    filter: ScaleFilter::Bilinear,
                     size: Some((1280, 720)),
                     ..options()
                 },
@@ -1285,9 +1292,8 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_take_and_repeat_prewarm_ready_pixels_but_long_gaps_park_the_decoder() {
+    fn scheduled_take_prewarms_ready_pixels_and_long_gaps_park_the_decoder() {
         use crate::{
-            ffmpeg::surface::SurfaceFrame,
             playlist::{Action, ClipSchedule, Event, Limits},
             preparation::PreparationService,
         };
@@ -1306,8 +1312,6 @@ mod tests {
             fade_in_us: 40_000,
             hold_us: Some(200_000),
             fade_out_us: 60_000,
-            pause_us: 2_090_000,
-            repeat: Repeat::Count(NonZeroU32::new(2).unwrap()),
         };
         let schedule = ClipSchedule::compile(
             10_000_000,
@@ -1374,88 +1378,12 @@ mod tests {
         let idle = stream.stats().0;
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(stream.stats().0, idle);
-        warm(4_000_000, 2_390_001);
-        let decoded = stream.stats().0;
-        // Holding a fixed future request must not continuously advance decoding.
-        for now in [4_020_000, 4_100_000, 4_200_000] {
-            assert!(
-                cpu.freeze_schedule(&schedule, now, Scope::default())
-                    .unwrap()
-                    .is_empty()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(stream.stats().0, decoded);
-        let primed = source.select(2_400_000, instance).unwrap();
-        let input = format::input(&path("animated-logo-video.mkv")).unwrap();
-        let mut reference = LogoDecoder::new(
-            input,
-            LogoStyle {
-                scale: Some("16:16".into()),
-                opacity: 1.0,
-                position: "0:0".into(),
-            },
-            2,
-            2,
-            None,
-        )
-        .unwrap();
-        let reference = loop {
-            let frame = reference.next_frame().unwrap().unwrap();
-            if frame.timing.contains(2_400_000) {
-                break frame;
-            }
-        };
-        for plane in 0..4 {
-            for row in 0..primed.frame.plane_height(plane) as usize {
-                let width = primed.frame.plane_width(plane) as usize;
-                assert_eq!(
-                    &primed.frame.data(plane)[row * primed.frame.stride(plane)
-                        ..row * primed.frame.stride(plane) + width],
-                    &reference.surface.frame.data(plane)[row * reference.surface.frame.stride(plane)
-                        ..row * reference.surface.frame.stride(plane) + width],
-                    "prewarming changed the animation phase"
-                );
-            }
-        }
-        let frozen = cpu
-            .freeze_schedule(&schedule, 4_400_000, Scope::default())
-            .unwrap();
-        let mut actual = frame::Video::new(Pixel::YUV420P, 32, 32);
-        let mut expected = frame::Video::new(Pixel::YUV420P, 32, 32);
-        for plane in 0..3 {
-            actual.data_mut(plane).fill(128);
-            expected.data_mut(plane).fill(128);
-        }
-        assert_eq!(
-            frozen
-                .blend(&mut actual, ColorEncoding::Bt601Limited)
-                .blended,
-            1
-        );
-        SurfaceFrame {
-            surface: primed.clone(),
-            x: 0,
-            y: 0,
-            opacity: 0.25,
-        }
-        .blend(&mut expected);
-        for plane in 0..3 {
-            assert_eq!(actual.data(plane), expected.data(plane));
-        }
-        assert!(
-            cpu.freeze_schedule(&schedule, 5_000_000, Scope::default())
-                .unwrap()
-                .is_empty()
-        );
         assert!(
             cpu.freeze_schedule(&schedule, 10_000_000, Scope::default())
                 .is_none()
         );
         cpu.stop_streams();
         assert!(service.join(Duration::from_secs(2)));
-        drop(frozen);
-        drop(primed);
         drop(schedule);
         drop(resource);
         cpu.retire();
@@ -1464,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_animation_fades_match_independent_frame_selection_at_multiple_program_rates() {
+    fn staggered_animation_fades_match_independent_frame_selection_at_multiple_program_rates() {
         use crate::ffmpeg::surface::SurfaceFrame;
         let budget = ResourceBudget::new(1024 * 1024, 32, 2);
         let mut cpu = CpuScene::new(4, 1024 * 1024).with_budget(budget.clone());
@@ -1481,8 +1409,6 @@ mod tests {
             fade_in_us: 80_000,
             hold_us: Some(240_000),
             fade_out_us: 120_000,
-            pause_us: 160_000,
-            repeat: Repeat::Forever,
         };
         let layers = (0..3)
             .map(|id| {
@@ -1512,7 +1438,7 @@ mod tests {
                 }
                 for layer in scene.layers.iter() {
                     if let Some(opacity) = layer.presentation.opacity(time).filter(|v| *v > 0.0) {
-                        let elapsed = layer.presentation.elapsed_us(time) % 600_000;
+                        let elapsed = layer.presentation.elapsed_us(time);
                         // Fixture delays are 100/300/200 ms; selection is independent
                         // of the source's production timeline lookup.
                         let selected = if elapsed < 100_000 {
@@ -1526,6 +1452,9 @@ mod tests {
                             surface: source.frames[selected].1.clone(),
                             x: layer.spec.position.0,
                             y: layer.spec.position.1,
+                            offset: (0.0, 0.0),
+                            scale: 1.0,
+                            clip: None,
                             opacity: opacity * layer.spec.opacity,
                         }
                         .blend(&mut expected);
@@ -1756,7 +1685,7 @@ mod tests {
                 ResourceKey { id: 4, revision: 4 },
                 &path("animated-logo.gif"),
                 AnimationOptions {
-                    high_quality: true,
+                    filter: ScaleFilter::Bilinear,
                     size: Some((3, 4)),
                     ..options()
                 },

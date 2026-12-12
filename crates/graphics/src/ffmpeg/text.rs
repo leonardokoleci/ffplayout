@@ -90,7 +90,10 @@ impl TextOverlay {
             surface: self.overlay.clone(),
             x: even_signed(placement.x),
             y: even_signed(placement.y),
+            offset: (0.0, 0.0),
+            scale: 1.0,
             opacity: placement.opacity,
+            clip: None,
         })
     }
 

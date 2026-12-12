@@ -99,11 +99,10 @@ listed authenticated endpoints also enforce the channel assignment where an
 | Method | Endpoint | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/playout/config/{id}` | `GA, CA, U` | Read the complete `PlayoutConfig`. |
-| `PUT` | `/api/playout/config/{id}` | `GA, CA` | Replace the complete `PlayoutConfig`. Use the response from `GET` as the request shape. The response contains `requires_restart`. Mail, notification, volume, program-logo and graphics-cache changes are runtime-safe; supported ingest policy/name updates and compatible output updates can also apply without restarting. Other changes may require a restart. Scoped `?scope=ingest`, `?scope=logo` and `?scope=graphics_cache` requests retain unrelated fields; see below. |
+| `PUT` | `/api/playout/config/{id}` | `GA, CA` | Replace the complete `PlayoutConfig`. Use the response from `GET` as the request shape. The response contains `requires_restart`. Mail, notification, volume, program-logo, graphics-cache and graphics-automation changes are runtime-safe; supported ingest policy/name updates and compatible output updates can also apply without restarting. Other changes may require a restart. Scoped `?scope=ingest`, `?scope=logo`, `?scope=graphics_cache` and `?scope=graphics_automation` requests retain unrelated fields; see below. |
 | `GET` | `/api/playout/outputs/{id}` | `GA, CA, U` | List configured outputs for the channel. |
 | `POST` | `/api/playout/outputs/{id}/{output}/retry` | `GA, CA` | Request reconnection of a failed output destination. No body; returns `true` when accepted. Returns HTTP 409 when the channel is not running or no failed destination can be retried. Acceptance does not mean reconnection has completed. |
 | `GET` | `/api/playout/codecs/{id}` | `GA, CA, U` | List supported codecs for HLS, RTMP, SRT, UDP, and custom outputs, including compatible hardware encoders and their curated encoder-setting schema. |
-| `GET` | `/api/text/fonts` | `GA, CA, U` | List available font families. |
 
 Scoped configuration updates use the same `PlayoutConfig` request shape as a
 full update:
@@ -116,7 +115,7 @@ See [live ingest](live_ingest.md) and [graphics control](graphics_control.md)
 for runtime behavior and the individual graphics settings.
 
 `PUT /api/playout/config/{id}` validates output mode, codecs, HLS subtitle
-settings, text preset references, and volume before persisting the change.
+settings, and volume before persisting the change.
 Video settings are submitted as `output.video_options`: a string map whose
 allowed keys, values, numeric bounds, defaults, and visibility conditions are
 provided with the selected video codec by `GET /api/playout/codecs/{id}`.
@@ -155,7 +154,6 @@ Uncompressed video codecs such as `rawvideo` and lossless audio codecs such as
 
 | Method | Endpoint | Access | Request body |
 | --- | --- | --- | --- |
-| `POST` | `/api/control/{id}/text` | `GA, CA, U` | A `TextPreset` object. Send an empty `text` with `use_filename: false` to clear the overlay. |
 | `POST` | `/api/control/{id}/playout` | `GA, CA, U` | `{ "control": "back" \| "next" \| "reset" }` |
 | `PUT` | `/api/control/{id}/audio` | `GA, CA` | `{ "volume": 0.0 }`, from `0.0` through `1.5`. |
 | `PUT` | `/api/control/{id}/ingest` | `GA, CA, U` | `{ "listener_id": 1, "session": "<SESSION>", "active": true }`. Select a ready live input; use `active: false` to end the selection. Returns `"Success"` when accepted. |
@@ -189,15 +187,22 @@ curl -X POST http://127.0.0.1:8787/api/control/1/process \
 | --- | --- | --- | --- |
 | `GET` | `/api/graphics/{id}` | `GA, CA, U` | Read `revision`, channel `running` state, the program `canvas`, and manual layer settings and status. |
 | `POST` | `/api/graphics/{id}` | `GA, CA, U` | Send a graphics action with the latest `revision`. Returns `{ "revision": <NEW_REVISION> }`. |
+| `GET` | `/api/graphics/templates` | `GA, CA, U` | List saved layer-set templates. |
+| `POST` | `/api/graphics/templates` | `GA, CA, U` | Create or replace a template from `{name, layers}`; each layer is `{name, settings}`. |
+| `DELETE` | `/api/graphics/templates/{id}` | `GA, CA, U` | Delete a saved template. |
+| `GET` | `/api/graphics/templates/{id}/download` | `GA, CA, U` | Download a template as one JSON file containing all its layers. |
+| `POST` | `/api/graphics/{id}/automation/preview` | `GA, CA, U` | Dry-run filename automation rules against `{source, title?, ad?, config?}` and return `{rule, captures, events}`. |
 
-Actions are `save`, `take`, `update`, `start`, `stop`, `visibility`, `clear` and
-`clear_all`. Commands with an outdated revision return HTTP 409. For example,
+Actions are `save`, `take`, `update`, `start`, `stop`, `visibility`, `clear`,
+`clear_all` and `load`. Commands with an outdated revision return HTTP 409. For example,
 `{ "action": "stop", "revision": 4, "layer": 1 }` stops layer 1 using revision 4.
 Read the current revision before sending a command; the example revision is
 not a fixed value. Save/Take requests include the layer's `name` and `settings`.
+`load` takes `layers` and replaces the whole saved layer set.
 See [graphics control HTTP API](graphics_control.md#http-api) for action
-payloads, persistence, preparation limits and layer-state semantics, and
-[playlist graphics](playlist_graphics.md) for clip-local graphics actions.
+payloads, persistence, preparation limits and layer-state semantics,
+[filename automation](graphics_control.md#filename-automation) for rule dry-runs,
+and [playlist graphics](playlist_graphics.md) for clip-local graphics actions.
 
 ## Playlists and programme data
 
@@ -277,14 +282,10 @@ curl 'http://127.0.0.1:8787/file/1/folder/file.mp4?access=<ACCESS_TOKEN>'
 `GET /file/{id}/{filename}` also accepts a normal bearer token and supports a
 single HTTP `Range` request for seeking.
 
-## Text presets and users
+## Users
 
 | Method | Endpoint | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/presets/{id}` | `GA, CA, U` | List presets for a channel. |
-| `POST` | `/api/presets/{id}` | `GA, CA, U` | Create a `TextPreset`. The channel is taken from the path. |
-| `PUT` | `/api/presets/{channel}/{preset}` | `GA, CA, U` | Update a `TextPreset`. |
-| `DELETE` | `/api/presets/{channel}/{preset}` | `GA, CA, U` | Delete a preset. |
 | `GET` | `/api/user` | `GA, CA, U` | Read the current user. |
 | `PUT` | `/api/user/{id}` | Self or `GA` | Update a user. Only a global admin can change channel assignments or two-factor settings. |
 | `GET` | `/api/user/{id}` | `GA` | Read a user by ID. |

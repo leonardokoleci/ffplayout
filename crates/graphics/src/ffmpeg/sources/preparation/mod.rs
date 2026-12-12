@@ -26,6 +26,34 @@ use self::{
 /// in the RGBA conversion domain, before the surface is scaled to its size.
 pub type Crop = (u32, u32, u32, u32);
 
+/// Per-source resampling kernel. `Fast` preserves the legacy straight-alpha
+/// standard path; the remaining variants select the actual filter kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScaleFilter {
+    /// Fast bilinear scaling that filters color and alpha independently.
+    Fast,
+    /// Antialiased bilinear scaling with alpha-aware filtering.
+    #[default]
+    Bilinear,
+    /// Bicubic (Catmull-Rom) scaling for sharper edges.
+    Bicubic,
+    /// Lanczos scaling for the sharpest result at the highest cost.
+    Lanczos,
+    /// Nearest-neighbor scaling, useful for pixel art.
+    Nearest,
+}
+
+impl ScaleFilter {
+    /// Map the legacy high-quality switch onto the closest filter choice.
+    pub fn from_quality(high_quality: bool) -> Self {
+        if high_quality {
+            Self::Bilinear
+        } else {
+            Self::Fast
+        }
+    }
+}
+
 /// The cached CPU adapter accepts encoded premultiplication. The scene-level
 /// alpha enum remains independent of this backend and its SDR conversion policy.
 #[derive(Default)]
@@ -76,18 +104,29 @@ impl SourcePreparation {
         size: (u32, u32),
         high_quality: bool,
     ) -> Result<frame::Video> {
-        if !high_quality && alpha == Alpha::Straight {
-            // Reuse the validated direct path, including separate alpha planes.
-            self.prepare_with_execution(
-                source,
-                auxiliary,
-                alpha,
-                size,
-                PreparationExecution::Standard,
-            )
-        } else {
-            self.prepare(source, auxiliary, alpha, size)
-        }
+        self.prepare_with_filter(
+            source,
+            auxiliary,
+            alpha,
+            size,
+            ScaleFilter::from_quality(high_quality),
+        )
+    }
+
+    /// Prepare with the requested per-source scaling filter.
+    pub fn prepare_with_filter(
+        &mut self,
+        source: &frame::Video,
+        auxiliary: Option<&frame::Video>,
+        alpha: Alpha,
+        size: (u32, u32),
+        filter: ScaleFilter,
+    ) -> Result<frame::Video> {
+        let execution = filter_execution(filter, alpha);
+
+        self.prepare_cropped_with_execution_and_filter(
+            source, auxiliary, alpha, size, execution, None, filter,
+        )
     }
 
     pub fn prepare_with_execution(
@@ -98,7 +137,15 @@ impl SourcePreparation {
         size: (u32, u32),
         execution: PreparationExecution<'_>,
     ) -> Result<frame::Video> {
-        self.prepare_cropped_with_execution(source, auxiliary, alpha, size, execution, None)
+        self.prepare_cropped_with_execution_and_filter(
+            source,
+            auxiliary,
+            alpha,
+            size,
+            execution,
+            None,
+            ScaleFilter::default(),
+        )
     }
 
     /// Prepare with a source-relative crop rectangle applied before scaling.
@@ -110,13 +157,36 @@ impl SourcePreparation {
         size: (u32, u32),
         crop: Crop,
     ) -> Result<frame::Video> {
-        self.prepare_cropped_with_execution(
+        self.prepare_cropped_with_filter(
             source,
             auxiliary,
             alpha,
             size,
-            PreparationExecution::Adaptive,
+            crop,
+            ScaleFilter::default(),
+        )
+    }
+
+    /// Prepare with a source-relative crop and the requested scaling filter.
+    pub fn prepare_cropped_with_filter(
+        &mut self,
+        source: &frame::Video,
+        auxiliary: Option<&frame::Video>,
+        alpha: Alpha,
+        size: (u32, u32),
+        crop: Crop,
+        filter: ScaleFilter,
+    ) -> Result<frame::Video> {
+        let execution = filter_execution(filter, alpha);
+
+        self.prepare_cropped_with_execution_and_filter(
+            source,
+            auxiliary,
+            alpha,
+            size,
+            execution,
             Some(crop),
+            filter,
         )
     }
 
@@ -128,6 +198,28 @@ impl SourcePreparation {
         size: (u32, u32),
         execution: PreparationExecution<'_>,
         crop: Option<Crop>,
+    ) -> Result<frame::Video> {
+        self.prepare_cropped_with_execution_and_filter(
+            source,
+            auxiliary,
+            alpha,
+            size,
+            execution,
+            crop,
+            ScaleFilter::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cropped_with_execution_and_filter(
+        &mut self,
+        source: &frame::Video,
+        auxiliary: Option<&frame::Video>,
+        alpha: Alpha,
+        size: (u32, u32),
+        execution: PreparationExecution<'_>,
+        crop: Option<Crop>,
+        filter: ScaleFilter,
     ) -> Result<frame::Video> {
         let reference =
             matches!(execution, PreparationExecution::Reference) || cfg!(target_endian = "big");
@@ -189,10 +281,12 @@ impl SourcePreparation {
             && alpha == Alpha::Straight
             && (!resize || !has_alpha || matches!(execution, PreparationExecution::Standard))
         {
-            let mut output = self.direct.run(source, Pixel::YUVA420P, size, None)?;
+            let mut output = self
+                .direct
+                .run(source, Pixel::YUVA420P, size, None, filter)?;
 
             if let Some(mask) = auxiliary {
-                let mask = self.mask.run(mask, Pixel::GRAY8, size, None)?;
+                let mask = self.mask.run(mask, Pixel::GRAY8, size, None, filter)?;
                 rgba::attach_alpha8(&mask, &mut output);
             }
 
@@ -239,6 +333,9 @@ impl SourcePreparation {
                 Pixel::RGBA64LE,
                 (source.width(), source.height()),
                 Some(conversion),
+                // A same-size conversion never resamples; keep the cached
+                // context stable regardless of the requested filter.
+                ScaleFilter::default(),
             )?
         };
 
@@ -248,6 +345,7 @@ impl SourcePreparation {
                 Pixel::GRAY16LE,
                 (source.width(), source.height()),
                 None,
+                ScaleFilter::default(),
             )?;
             attach_alpha(&mask, &mut rgb);
         }
@@ -279,9 +377,9 @@ impl SourcePreparation {
             }
 
             rgb = if reference {
-                self.resize.run(&rgb, Pixel::RGBA64LE, size, None)?
+                self.resize.run(&rgb, Pixel::RGBA64LE, size, None, filter)?
             } else {
-                self.optimized.run(&rgb, size, pool)?
+                self.optimized.run(&rgb, size, pool, filter)?
             };
         }
 
@@ -293,6 +391,16 @@ impl SourcePreparation {
         mark_straight(&mut output);
 
         Ok(output)
+    }
+}
+
+/// The legacy fast path only differs for straight-alpha sources: it scales
+/// color and alpha independently through the validated direct path.
+fn filter_execution(filter: ScaleFilter, alpha: Alpha) -> PreparationExecution<'static> {
+    if filter == ScaleFilter::Fast && alpha == Alpha::Straight {
+        PreparationExecution::Standard
+    } else {
+        PreparationExecution::Adaptive
     }
 }
 

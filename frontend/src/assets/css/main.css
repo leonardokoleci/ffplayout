@@ -119,6 +119,15 @@
     --alert-color: var(--color-error);
 }
 
+/* Soft/outline/dash alerts use a tinted or transparent background, so the
+   solid `*-content` text color has poor contrast there. Color the text with
+   the alert color itself instead. */
+.alert-soft,
+.alert-outline,
+.alert-dash {
+    color: var(--alert-color, var(--color-base-content));
+}
+
 @font-face {
     font-family: 'DigitalNumbers';
     src: url('@/assets/fonts/DigitalNumbers-Regular.woff') format('woff');

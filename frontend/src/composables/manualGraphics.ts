@@ -8,7 +8,7 @@ export interface ManualGraphicLayer {
     running: boolean
     visible: boolean
     active: boolean
-    error?: string
+    error?: string | null
 }
 
 export interface ManualGraphicsStatus {
@@ -16,6 +16,29 @@ export interface ManualGraphicsStatus {
     running: boolean
     canvas: [number, number]
     layers: ManualGraphicLayer[]
+}
+
+export function graphicLayerOrder(layers: readonly ManualGraphicLayer[]): ManualGraphicLayer[] {
+    return [...layers].sort((a, b) => (b.settings.z_index ?? 0) - (a.settings.z_index ?? 0) || b.layer - a.layer)
+}
+
+export function reorderGraphicZ(
+    layers: readonly ManualGraphicLayer[],
+    fromLayer: number,
+    toLayer: number,
+): { layer: number; z_index: number }[] {
+    const order = graphicLayerOrder(layers)
+    const from = order.findIndex((layer) => layer.layer === fromLayer)
+    const to = order.findIndex((layer) => layer.layer === toLayer)
+    if (from < 0 || to < 0 || from === to) return []
+
+    const [moved] = order.splice(from, 1)
+    order.splice(to, 0, moved)
+
+    const current = new Map(layers.map((layer) => [layer.layer, layer.settings.z_index ?? 0]))
+    return order
+        .map((layer, index) => ({ layer: layer.layer, z_index: order.length - 1 - index }))
+        .filter((change) => current.get(change.layer) !== change.z_index)
 }
 
 /** Network state is kept separate from editable layer drafts. */

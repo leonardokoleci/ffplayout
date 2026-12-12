@@ -5,7 +5,11 @@ import {
     graphicFitSize,
     graphicResizeSize,
     graphicResizeFromCorner,
+    graphicResizeFromHandle,
+    graphicRestorePatch,
+    graphicLayoutSnapshot,
     graphicSnapPosition,
+    graphicSnapResize,
     graphicSelectionRect,
 } from '../graphicsLayout.ts'
 import { formatLogoSize, parseLogoSize } from '../logoSize.ts'
@@ -51,6 +55,41 @@ test('corner resizing stretches width and height independently in program pixels
     assert.deepEqual(graphicResizeSize([1280, 720], [0, 10], [1920, 1080], [480, 270]), [1280, 760])
 })
 
+test('edge and corner handles resize while keeping the opposite edge anchored', () => {
+    const canvas: [number, number] = [1920, 1080]
+    const position: [number, number] = [100, 100]
+    const size: [number, number] = [400, 200]
+    const source: [number, number] = [400, 200]
+    assert.deepEqual(graphicResizeFromHandle(position, size, [20, 0], canvas, canvas, source, 'r'), {
+        position: [100, 100],
+        size: [420, 200],
+    })
+    assert.deepEqual(graphicResizeFromHandle(position, size, [20, 0], canvas, canvas, source, 'l'), {
+        position: [120, 100],
+        size: [380, 200],
+    })
+    assert.deepEqual(graphicResizeFromHandle(position, size, [0, 20], canvas, canvas, source, 'b'), {
+        position: [100, 100],
+        size: [400, 220],
+    })
+    assert.deepEqual(graphicResizeFromHandle(position, size, [0, 20], canvas, canvas, source, 't'), {
+        position: [100, 120],
+        size: [400, 180],
+    })
+    assert.deepEqual(graphicResizeFromHandle(position, size, [20, 20], canvas, canvas, source, 'tl'), {
+        position: [120, 120],
+        size: [380, 180],
+    })
+    assert.deepEqual(graphicResizeFromHandle(position, size, [20, 20], canvas, canvas, source, 'br'), {
+        position: [100, 100],
+        size: [420, 220],
+    })
+    assert.deepEqual(graphicResizeFromHandle(position, size, [20, 20], canvas, canvas, source, 'r', true), {
+        position: [100, 100],
+        size: [420, 200],
+    })
+})
+
 test('locked corner resizing projects the drag onto the source aspect ratio', () => {
     assert.deepEqual(
         graphicResizeSize([1280, 720], [80, 45], [1920, 1080], [480, 270], [3840, 2160], true),
@@ -84,24 +123,124 @@ test('fitting oversized and portrait sources preserves aspect and makes corner h
 test('center snapping uses preview distance and shows independent alignment guides', () => {
     assert.deepEqual(graphicSnapPosition([790, 438], [320, 180], [1920, 1080], [480, 270]), {
         position: [800, 450],
-        guides: [true, true],
+        guides: [
+            { axis: 0, position: 960 },
+            { axis: 1, position: 540 },
+        ],
     })
     assert.deepEqual(graphicSnapPosition([774, 450], [320, 180], [1920, 1080], [480, 270]), {
         position: [774, 450],
-        guides: [false, true],
+        guides: [{ axis: 1, position: 540 }],
     })
     assert.deepEqual(graphicSnapPosition([790, 430], [320, 180], [1920, 1080], [1920, 1080]), {
         position: [790, 430],
-        guides: [false, false],
+        guides: [],
     })
     assert.deepEqual(graphicSnapPosition([-100, 0], [2120, 1080], [1920, 1080], [480, 270]), {
         position: [-100, 0],
-        guides: [true, true],
+        guides: [
+            { axis: 0, position: 960 },
+            { axis: 1, position: 540 },
+            { axis: 1, position: 0 },
+            { axis: 1, position: 1080 },
+        ],
     })
     assert.deepEqual(graphicSnapPosition([10, 20], [0, NaN], [1920, 1080], [0, 270]), {
         position: [10, 20],
-        guides: [false, false],
+        guides: [],
     })
+})
+
+test('edge and peer alignment snap to the nearest helper and report every matching guide', () => {
+    const canvas: [number, number] = [1920, 1080]
+    const preview: [number, number] = [480, 270]
+    const size: [number, number] = [320, 180]
+
+    assert.deepEqual(graphicSnapPosition([14, 300], size, canvas, preview), {
+        position: [0, 300],
+        guides: [{ axis: 0, position: 0 }],
+    })
+    assert.deepEqual(graphicSnapPosition([1598, 300], size, canvas, preview), {
+        position: [1600, 300],
+        guides: [{ axis: 0, position: 1920 }],
+    })
+    assert.deepEqual(
+        graphicSnapPosition([706, 300], size, canvas, preview, [{ position: [700, 200], size: [200, 100] }]),
+        {
+            position: [700, 300],
+            guides: [
+                { axis: 0, position: 700 },
+                { axis: 1, position: 300 },
+            ],
+        },
+    )
+    assert.deepEqual(
+        graphicSnapPosition([586, 300], size, canvas, preview, [{ position: [700, 200], size: [200, 100] }]),
+        {
+            position: [580, 300],
+            guides: [
+                { axis: 0, position: 900 },
+                { axis: 1, position: 300 },
+            ],
+        },
+    )
+    assert.deepEqual(
+        graphicSnapPosition([800, 300], size, canvas, preview, [{ position: [800, 200], size: [200, 100] }]),
+        {
+            position: [800, 300],
+            guides: [
+                { axis: 0, position: 960 },
+                { axis: 0, position: 800 },
+                { axis: 1, position: 300 },
+            ],
+        },
+    )
+})
+
+test('resizing snaps moving edges and centers to the same helper lines', () => {
+    const canvas: [number, number] = [1920, 1080]
+    const preview: [number, number] = [480, 270]
+
+    assert.deepEqual(graphicSnapResize({ position: [100, 100], size: [846, 300] }, 'r', canvas, preview), {
+        position: [100, 100],
+        size: [860, 300],
+        guides: [{ axis: 0, position: 960 }],
+    })
+    assert.deepEqual(
+        graphicSnapResize({ position: [1008, 100], size: [200, 100] }, 'l', canvas, preview, [
+            { position: [900, 100], size: [200, 100] },
+        ]),
+        {
+            position: [1000, 100],
+            size: [208, 100],
+            guides: [
+                { axis: 0, position: 1000 },
+                { axis: 0, position: 1100 },
+            ],
+        },
+    )
+    assert.deepEqual(graphicSnapResize({ position: [100, 700], size: [300, 358] }, 'b', canvas, preview), {
+        position: [100, 700],
+        size: [300, 380],
+        guides: [{ axis: 1, position: 1080 }],
+    })
+    assert.deepEqual(graphicSnapResize({ position: [100, 100], size: [200, 200] }, 'b', canvas, preview), {
+        position: [100, 100],
+        size: [200, 200],
+        guides: [],
+    })
+})
+
+test('layout snapshots restore position, size and crop changes', () => {
+    assert.deepEqual(
+        graphicRestorePatch(graphicLayoutSnapshot([100, 200], [300, 400], [10, 20, 30, 40]), [50, 60, 70, 80]),
+        { position: [100, 200], size: [300, 400], crop: [10, 20, 30, 40] },
+    )
+    assert.deepEqual(graphicRestorePatch(graphicLayoutSnapshot([100, 200]), [50, 60, 70, 80]), {
+        position: [100, 200],
+        crop: null,
+    })
+    assert.deepEqual(graphicRestorePatch(graphicLayoutSnapshot([100, 200]), null), { position: [100, 200] })
 })
 
 test('top-left resizing anchors the bottom-right corner through growth, shrinkage and size limits', () => {

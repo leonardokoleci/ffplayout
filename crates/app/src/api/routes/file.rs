@@ -38,6 +38,13 @@ pub struct FileAccessRequest {
     filename: String,
 }
 
+/// Request body for probing the durations of several files at once.
+#[derive(Debug, Deserialize)]
+pub struct MediaInfoBatchRequest {
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct MediaFavoriteRequest {
     path: String,
@@ -51,6 +58,9 @@ pub struct MediaFavoriteRequest {
 /// curl -X POST http://127.0.0.1:8787/api/file/1/browse -H 'Content-Type: application/json'
 /// -d '{ "source": "/" }' -H 'Authorization: Bearer <TOKEN>'
 /// ```
+///
+/// A non-empty `search` field switches the listing to a recursive,
+/// case-insensitive name search below the source path.
 pub async fn file_browser(
     State(state): State<AppState>,
     Path(id): Path<i32>,
@@ -116,6 +126,45 @@ pub async fn browse_selection(
         .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
 
     Ok(Json(manager.storage.browse_selection(&data).await?))
+}
+
+/// **Get media durations for many files**
+///
+/// Returns the durations in the order of the input `sources`; unprovable
+/// sources report `0.0`. Used by the media browser to fill durations in the
+/// background after a folder listing was served without probing.
+///
+/// ```BASH
+/// curl -X POST http://127.0.0.1:8787/api/file/1/media-info-batch
+/// -H 'Content-Type: application/json' -H 'Authorization: Bearer <TOKEN>'
+/// -d '{"sources": ["clip-a.mp4", "clip-b.mp4"]}'
+/// ```
+pub async fn media_info_batch(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Json(data): Json<MediaInfoBatchRequest>,
+) -> Result<Json<Vec<f64>>, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+
+    let manager = state
+        .controller
+        .read()
+        .await
+        .get(id)
+        .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
+
+    Ok(Json(
+        manager
+            .storage
+            .selection_media_info_batch(&data.sources)
+            .await?,
+    ))
 }
 
 pub async fn selection_media_info(

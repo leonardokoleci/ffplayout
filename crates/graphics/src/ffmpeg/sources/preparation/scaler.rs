@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use ffmpeg_next::{ffi, frame, software::scaling, util::format::pixel::Pixel};
 
-use super::color::ColorConversion;
+use super::{ScaleFilter, color::ColorConversion};
 
 #[derive(Default)]
 pub(super) struct Scaler {
     context: Option<scaling::Context>,
     conversion: Option<ColorConversion>,
+    filter: ScaleFilter,
 }
 
 impl Scaler {
@@ -16,8 +17,10 @@ impl Scaler {
         format: Pixel,
         size: (u32, u32),
         conversion: Option<ColorConversion>,
+        filter: ScaleFilter,
     ) -> Result<frame::Video> {
         let changed = self.conversion != conversion
+            || self.filter != filter
             || self.context.as_ref().is_none_or(|context| {
                 let input = context.input();
                 let output = context.output();
@@ -30,11 +33,17 @@ impl Scaler {
             });
 
         if changed {
+            let kernel = match filter {
+                ScaleFilter::Nearest => scaling::flag::Flags::POINT,
+                ScaleFilter::Fast | ScaleFilter::Bilinear => scaling::flag::Flags::BILINEAR,
+                ScaleFilter::Bicubic => scaling::flag::Flags::BICUBIC,
+                ScaleFilter::Lanczos => scaling::flag::Flags::LANCZOS,
+            };
             // Keep the established no-normalization path byte compatible.
             let flags = if format == Pixel::YUVA420P {
-                scaling::flag::Flags::BILINEAR
+                kernel
             } else {
-                scaling::flag::Flags::BILINEAR | scaling::flag::Flags::ACCURATE_RND
+                kernel | scaling::flag::Flags::ACCURATE_RND
             };
             let mut context = scaling::Context::get(
                 source.format(),
@@ -69,6 +78,7 @@ impl Scaler {
 
             self.context = Some(context);
             self.conversion = conversion;
+            self.filter = filter;
         }
 
         let mut output = frame::Video::empty();

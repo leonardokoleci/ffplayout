@@ -13,7 +13,7 @@ use clap::Parser;
 use ff_graphics::{
     ffmpeg::{
         scene::{CpuScene, SceneScaleCache},
-        sources::animation::AnimationOptions,
+        sources::{animation::AnimationOptions, preparation::ScaleFilter},
     },
     playback::{Repeat, Transition},
     preparation::PreparationService,
@@ -144,7 +144,7 @@ fn main() -> Result<()> {
             },
             &root.join(file),
             AnimationOptions {
-                high_quality: true,
+                filter: ScaleFilter::Bilinear,
                 size: Some((320, 180)),
                 crop: None,
                 repeat: Repeat::Forever,
@@ -157,6 +157,7 @@ fn main() -> Result<()> {
             resource: resource.key,
             z: index as i32,
             scope: Scope::default(),
+            clip: None,
             canvas: (options.width, options.height),
             position: (index as i32 * 80, index as i32 * 40),
             opacity: 0.8,
@@ -172,8 +173,6 @@ fn main() -> Result<()> {
                         fade_in_us: 200_000,
                         hold_us: Some(2_000_000),
                         fade_out_us: 300_000,
-                        pause_us: 500_000,
-                        repeat: Repeat::Forever,
                     },
                 },
             ],

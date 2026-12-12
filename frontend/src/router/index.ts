@@ -54,7 +54,7 @@ const router = createRouter({
         {
             path: '/message',
             name: 'message',
-            redirect: (to) => ({ name: 'graphics-text', query: to.query }),
+            redirect: (to) => ({ name: 'graphics-live', query: to.query }),
         },
         {
             path: '/graphics',
@@ -66,7 +66,7 @@ const router = createRouter({
                     name: 'graphics-live',
                     component: () => import('@/components/graphics/GraphicsControl.vue'),
                 },
-                { path: 'text', name: 'graphics-text', component: () => import('@/views/MessageView.vue') },
+
                 {
                     path: 'logo',
                     name: 'graphics-logo',
@@ -76,6 +76,11 @@ const router = createRouter({
                     path: 'settings',
                     name: 'graphics-settings',
                     component: () => import('@/components/graphics/GraphicsCacheSettings.vue'),
+                },
+                {
+                    path: 'automation',
+                    name: 'graphics-automation',
+                    component: () => import('@/components/graphics/GraphicsAutomationEditor.vue'),
                 },
             ],
         },
@@ -131,6 +136,12 @@ const router = createRouter({
                     path: 'recording',
                     name: 'configure-recording',
                     component: () => import('@/components/config/ConfigRecording.vue'),
+                    meta: { showHeader: true, roles: ['global_admin', 'channel_admin'] },
+                },
+                {
+                    path: 'epg',
+                    name: 'configure-epg',
+                    component: () => import('@/components/config/ConfigEpgRules.vue'),
                     meta: { showHeader: true, roles: ['global_admin', 'channel_admin'] },
                 },
                 {

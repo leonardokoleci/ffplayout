@@ -390,6 +390,7 @@ mod tests {
             resource,
             z,
             scope: Scope::default(),
+            clip: None,
             canvas: (1280, 720),
             position: (10, 20),
             opacity: 1.0,

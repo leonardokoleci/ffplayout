@@ -75,7 +75,6 @@ function removeOutput(item: PlayoutConfigExt['output']) {
 async function onSubmitPlayout() {
     try {
         const update = await configStore.setPlayoutConfig(configStore.playout)
-        configStore.onetimeInfo = true
         const { requires_restart: requiresRestart } = update
 
         indexStore.msgAlert('success', t('config.updatePlayoutSuccess'), 2)

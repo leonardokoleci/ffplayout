@@ -1,6 +1,6 @@
 //! Playlist graphics schema and bounded background preparation.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, PoisonError},
@@ -10,28 +10,43 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use ff_engine::ClipGraphics;
 use ff_graphics::{
+    bitmap::StraightRgbaBitmap,
     ffmpeg::{
         scene::CpuScene,
-        sources::{animation::AnimationOptions, html::HtmlTarget},
+        sources::{
+            animation::AnimationOptions,
+            html::{HtmlRenderOptions, HtmlTarget},
+            preparation::ScaleFilter,
+        },
     },
-    playback::{Repeat, Transition},
+    playback::{AnimationPreset, AnimationSpec, AnimationTrack, Easing, Repeat, Transition},
     playlist::{Action, ClipSchedule, Event, Limits},
-    scene::{LayerId, LayerSpec, Scope},
+    scene::{ClipWindow, LayerId, LayerSpec, Scope},
     source::Completion,
+    style::{RgbaColor, TextPosition, TextScroll, TextStyle, TextWeight},
     surface::{Resource, ResourceKey},
+    text::rasterize_overlay_text_bounded,
 };
 use log::warn;
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex, Notify, Semaphore},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod automation;
 pub(crate) mod manual;
 
 use crate::{file::norm_abs_path, player::utils::Media};
+
+const DEFAULT_HTML_FPS: u32 = 60;
+const DEFAULT_CAPTURE_INTERVAL_MS: u64 = 100;
+const MIN_HTML_FPS: u32 = 1;
+const MAX_HTML_FPS: u32 = 120;
+const MIN_CAPTURE_INTERVAL_MS: u64 = 16;
+const MAX_CAPTURE_INTERVAL_MS: u64 = 1000;
 
 #[derive(Deserialize)]
 struct GraphicEvent {
@@ -40,14 +55,206 @@ struct GraphicEvent {
     action: GraphicAction,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct TextGraphicSettings {
+    // Automation placeholders may resolve to numbers; keep them as text.
+    #[serde(default, deserialize_with = "stringify_scalar")]
+    text: String,
+    #[serde(default)]
+    font_family: Option<String>,
+    #[serde(default)]
+    font_weight: Option<String>,
+    #[serde(default = "default_text_font_size")]
+    font_size: f32,
+    #[serde(default = "default_text_line_spacing")]
+    line_spacing: f32,
+    #[serde(default = "default_text_color")]
+    text_color: String,
+    #[serde(default = "full_opacity")]
+    text_opacity: f64,
+    #[serde(default)]
+    background: Option<TextGraphicBackground>,
+    #[serde(default)]
+    scroll: Option<TextGraphicScroll>,
+    #[serde(default)]
+    use_filename: bool,
+    #[serde(default)]
+    filename_regex: Option<String>,
+}
+
+fn default_text_font_size() -> f32 {
+    24.0
+}
+
+fn default_text_line_spacing() -> f32 {
+    4.0
+}
+
+fn default_text_color() -> String {
+    "#ffffff".to_string()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TextGraphicBackground {
+    #[serde(default = "default_text_background_color")]
+    color: String,
+    #[serde(default = "default_text_background_opacity")]
+    opacity: f64,
+    #[serde(default = "default_text_background_padding")]
+    padding: u32,
+}
+
+fn default_text_background_color() -> String {
+    "#000000".to_string()
+}
+
+fn default_text_background_opacity() -> f64 {
+    0.8
+}
+
+fn default_text_background_padding() -> u32 {
+    4
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TextGraphicScroll {
+    #[serde(default)]
+    direction: String,
+    #[serde(default = "default_text_scroll_speed")]
+    speed: u32,
+    #[serde(default = "default_text_scroll_repeat")]
+    repeat: i32,
+}
+
+fn default_text_scroll_speed() -> u32 {
+    100
+}
+
+fn default_text_scroll_repeat() -> i32 {
+    -1
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct AnimationConfig {
+    #[serde(rename = "in")]
+    in_animation: Option<AnimationPart>,
+    continuous: Option<AnimationPart>,
+    out: Option<AnimationPart>,
+}
+
+#[derive(Clone, Deserialize)]
+struct AnimationPart {
+    preset: String,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default = "default_easing")]
+    easing: String,
+    #[serde(default)]
+    distance: i32,
+}
+
+fn default_easing() -> String {
+    "ease_out".into()
+}
+
+fn stringify_scalar<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::String(text) => text,
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        _ => String::new(),
+    })
+}
+
+fn animation_part(part: Option<AnimationPart>) -> Result<AnimationSpec> {
+    let Some(part) = part else {
+        return Ok(AnimationSpec::default());
+    };
+    let preset = match part.preset.as_str() {
+        "none" => AnimationPreset::None,
+        "fade" => AnimationPreset::Fade,
+        "slide_left" => AnimationPreset::SlideLeft,
+        "slide_right" => AnimationPreset::SlideRight,
+        "slide_up" => AnimationPreset::SlideUp,
+        "slide_down" => AnimationPreset::SlideDown,
+        "slide_fade_left" => AnimationPreset::SlideFadeLeft,
+        "slide_fade_right" => AnimationPreset::SlideFadeRight,
+        "slide_fade_up" => AnimationPreset::SlideFadeUp,
+        "slide_fade_down" => AnimationPreset::SlideFadeDown,
+        "zoom_in" => AnimationPreset::ZoomIn,
+        "zoom_out" => AnimationPreset::ZoomOut,
+        "pulse" => AnimationPreset::Pulse,
+        "float" => AnimationPreset::Float,
+        "sway" => AnimationPreset::Sway,
+        "scroll" => AnimationPreset::Marquee,
+        "scroll_vertical" => AnimationPreset::MarqueeVertical,
+        _ => anyhow::bail!("unknown graphics animation preset"),
+    };
+    let easing = match part.easing.as_str() {
+        "linear" => Easing::Linear,
+        "ease_in" => Easing::EaseIn,
+        "ease_out" => Easing::EaseOut,
+        "ease_in_out" => Easing::EaseInOut,
+        "ease_in_out_sine" => Easing::EaseInOutSine,
+        "ease_out_quint" => Easing::EaseOutQuint,
+        "smooth" => Easing::Smooth,
+        "ease_out_back" => Easing::EaseOutBack,
+        "ease_out_elastic" => Easing::EaseOutElastic,
+        "ease_out_bounce" => Easing::EaseOutBounce,
+        _ => anyhow::bail!("unknown graphics animation easing"),
+    };
+    ensure!(
+        part.duration.is_finite() && part.duration >= 0.0,
+        "invalid graphics animation duration"
+    );
+    Ok(AnimationSpec {
+        preset,
+        duration_us: microseconds(part.duration)? as u64,
+        easing,
+        distance: part.distance,
+    })
+}
+
+fn animation_track(config: Option<AnimationConfig>) -> Result<AnimationTrack> {
+    let config = config.unwrap_or_default();
+    Ok(AnimationTrack {
+        in_animation: animation_part(config.in_animation)?,
+        continuous: animation_part(config.continuous)?,
+        out_animation: animation_part(config.out)?,
+    })
+}
+
+#[derive(Deserialize)]
+struct AnimationSettings {
+    animation: Option<Box<AnimationConfig>>,
+}
+
+pub(super) fn animation_track_from_settings(settings: &Value) -> Result<AnimationTrack> {
+    let settings: AnimationSettings = serde_json::from_value(settings.clone())?;
+
+    animation_track(settings.animation.map(|value| *value))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum GraphicAction {
     Take {
         layer: u64,
         source: String,
+        #[serde(default)]
+        text: Option<Box<TextGraphicSettings>>,
         #[serde(default = "high_quality_default")]
         high_quality: bool,
+        #[serde(default)]
+        scale_filter: Option<GraphicScaleFilter>,
+        #[serde(default)]
+        html_fps: Option<u32>,
+        #[serde(default)]
+        capture_interval_ms: Option<u64>,
         #[serde(default)]
         size: Option<(u32, u32)>,
         #[serde(default)]
@@ -66,14 +273,12 @@ enum GraphicAction {
         duration: Option<f64>,
         #[serde(default)]
         fade_out: f64,
-        #[serde(default)]
-        pause: f64,
-        #[serde(default)]
-        repeat: Repetitions,
         #[serde(default = "forever")]
         source_repeat: Repetitions,
         #[serde(default)]
         source_end: SourceEnd,
+        #[serde(default)]
+        animation: Option<Box<AnimationConfig>>,
     },
     Update {
         layer: u64,
@@ -148,8 +353,43 @@ fn high_quality_default() -> bool {
     true
 }
 
+/// Per-layer resampling kernel; `high_quality` remains the legacy switch.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GraphicScaleFilter {
+    Fast,
+    Bilinear,
+    Bicubic,
+    Lanczos,
+    Nearest,
+}
+
+impl From<GraphicScaleFilter> for ScaleFilter {
+    fn from(filter: GraphicScaleFilter) -> Self {
+        match filter {
+            GraphicScaleFilter::Fast => Self::Fast,
+            GraphicScaleFilter::Bilinear => Self::Bilinear,
+            GraphicScaleFilter::Bicubic => Self::Bicubic,
+            GraphicScaleFilter::Lanczos => Self::Lanczos,
+            GraphicScaleFilter::Nearest => Self::Nearest,
+        }
+    }
+}
+
 fn full_opacity() -> f64 {
     1.0
+}
+
+pub(crate) fn validate_events(data: &Value) -> Result<()> {
+    let events: Vec<GraphicEvent> =
+        serde_json::from_value(data.clone()).context("invalid graphics event")?;
+    ensure!(
+        events.len() <= Limits::default().events,
+        "graphics event limit exceeded ({})",
+        Limits::default().events
+    );
+
+    Ok(())
 }
 
 fn microseconds(seconds: f64) -> Result<i64> {
@@ -387,6 +627,124 @@ impl GraphicsPreparer {
         }
     }
 
+    fn merge_graphics(explicit: Option<&Value>, automation: Option<&Value>) -> Option<Arc<Value>> {
+        let (Some(explicit), Some(automation)) = (explicit, automation) else {
+            return explicit.or(automation).cloned().map(Arc::new);
+        };
+        let (Some(explicit_events), Some(automation_events)) =
+            (explicit.as_array(), automation.as_array())
+        else {
+            return Some(Arc::new(explicit.clone()));
+        };
+        if automation_events.is_empty() {
+            return Some(Arc::new(explicit.clone()));
+        }
+
+        // A matched rule owns its text layers: its interpolated text content
+        // replaces the clip's text content while the clip keeps its own
+        // positioning and styling. Text layers the rule introduces without a
+        // clip counterpart keep the rule's take as-is.
+        let mut rule_text: BTreeMap<u64, Value> = BTreeMap::new();
+        for event in automation_events {
+            if let Some(layer) = text_take_layer(event)
+                && let Some(content) = event.get("text").and_then(|text| text.get("text")).cloned()
+            {
+                rule_text.entry(layer).or_insert(content);
+            }
+        }
+
+        let mut merged: Vec<Value> =
+            Vec::with_capacity(explicit_events.len() + automation_events.len());
+        let mut dominated = BTreeSet::new();
+
+        for event in explicit_events {
+            let dominated_here =
+                text_take_layer(event).is_some_and(|layer| rule_text.contains_key(&layer));
+            if dominated_here {
+                let layer = text_take_layer(event).expect("layer checked above");
+                dominated.insert(layer);
+                let mut event = event.clone();
+                if let Some(settings) = event.get_mut("text").and_then(Value::as_object_mut) {
+                    settings.insert(
+                        "text".to_string(),
+                        rule_text.get(&layer).expect("layer checked above").clone(),
+                    );
+                } else {
+                    event["text"] = json!({ "text": rule_text.get(&layer).cloned() });
+                }
+                merged.push(event);
+            } else {
+                merged.push(event.clone());
+            }
+        }
+
+        for event in automation_events {
+            if text_take_layer(event).is_some_and(|layer| dominated.contains(&layer)) {
+                continue;
+            }
+            merged.push(event.clone());
+        }
+
+        let mut events = Vec::with_capacity(merged.len());
+        let mut seen = BTreeSet::new();
+
+        for event in &merged {
+            let key = (
+                event
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                event.get("layer").and_then(Value::as_u64),
+                event
+                    .get("at")
+                    .and_then(Value::as_f64)
+                    .map(f64::to_bits)
+                    .unwrap_or(0),
+            );
+            if seen.insert(key) {
+                events.push(event.clone());
+            }
+        }
+
+        events.sort_by(|left, right| {
+            let left_at = left.get("at").and_then(Value::as_f64);
+            let right_at = right.get("at").and_then(Value::as_f64);
+
+            left_at
+                .partial_cmp(&right_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        Some(Arc::new(Value::Array(events)))
+    }
+
+    fn apply_filename_text(data: &Value, node: &Media) -> Value {
+        let mut data = data.clone();
+        let Some(events) = data.as_array_mut() else {
+            return data;
+        };
+
+        for event in events.iter_mut() {
+            let is_take = event.get("action").and_then(Value::as_str) == Some("take");
+            let Some(text) = event.get_mut("text").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if is_take && text.get("use_filename").and_then(Value::as_bool) == Some(true) {
+                let filename = filename_text(
+                    &node.source,
+                    text.get("filename_regex").and_then(Value::as_str),
+                );
+
+                if !filename.trim().is_empty() {
+                    text.insert("text".to_string(), Value::String(filename));
+                }
+            }
+        }
+
+        data
+    }
+
     pub(crate) fn for_clip(
         &self,
         node: &Media,
@@ -394,9 +752,14 @@ impl GraphicsPreparer {
         canvas: (u32, u32),
         channel: i32,
         browser: Option<PathBuf>,
+        automation: Option<&Value>,
     ) -> Option<ClipGraphics> {
         self.cancel_clips();
-        let data = node.graphics.as_ref()?;
+        let explicit_graphics = node
+            .graphics
+            .as_deref()
+            .map(|graphics| Self::apply_filename_text(graphics, node));
+        let data = Self::merge_graphics(explicit_graphics.as_ref(), automation)?;
         if data.is_null() || data.as_array().is_some_and(Vec::is_empty) {
             return None;
         }
@@ -414,7 +777,7 @@ impl GraphicsPreparer {
                 return None;
             }
         };
-        let data = data.clone();
+        let data = Arc::new(Self::apply_filename_text(data.as_ref(), node));
         let root = root.to_path_buf();
         let (pending, completion) = ClipGraphics::deferred();
         let preparation = self.preparation.clone();
@@ -440,7 +803,7 @@ impl GraphicsPreparer {
             }
 
             match result {
-                Ok((renderer, schedule)) => {
+                Ok((renderer, schedule, _)) => {
                     completion.publish(ClipGraphics::new(renderer, schedule));
                 }
                 Err(error) => {
@@ -477,13 +840,16 @@ struct Asset {
     crop: Option<(u32, u32, u32, u32)>,
     source_repeat: u32,
     source_end: SourceEnd,
-    high_quality: bool,
+    filter: ScaleFilter,
+    frame_rate: u32,
+    capture_interval: Duration,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum AssetSource {
     Local(PathBuf),
     Remote(String),
+    Text(String),
 }
 
 #[cfg(test)]
@@ -508,6 +874,7 @@ fn prepare_scene(
         cancelled,
         Some(ff_graphics::preparation::PreparationService::default()),
     )
+    .map(|(renderer, schedule, _)| (renderer, schedule))
 }
 
 struct SceneRequest<'a> {
@@ -520,13 +887,45 @@ struct SceneRequest<'a> {
     omissions: Option<&'a mut Vec<String>>,
 }
 
+type PreparedAnimations = Vec<(LayerId, AnimationTrack)>;
+
+/// Layer of a graphics event that takes a text layer, if any.
+fn text_take_layer(event: &Value) -> Option<u64> {
+    let take = event.get("action").and_then(Value::as_str) == Some("take");
+    let text_source = event
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|source| source.to_ascii_lowercase().starts_with("text://"));
+    let layer = event.get("layer").and_then(Value::as_u64)?;
+
+    (take && text_source).then_some(layer)
+}
+
+/// Text content derived from a media source: the first capture group of the
+/// configured regex, or the whole source when it does not match.
+pub(super) fn filename_text(source: &str, regex: Option<&str>) -> String {
+    let source = source.trim();
+    // The regex always runs against the plain file name, never the full path.
+    // `fancy-regex` supports lookarounds, which the `regex` crate rejects.
+    let name = std::path::Path::new(source)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| source.to_string());
+    regex
+        .and_then(|pattern| fancy_regex::Regex::new(pattern).ok())
+        .and_then(|regex| regex.captures(&name).ok().flatten())
+        .and_then(|captures| captures.get(1).or_else(|| captures.get(0)))
+        .map(|capture| capture.as_str().to_string())
+        .unwrap_or(name)
+}
+
 fn prepare_scene_budgeted(
     data: &Value,
     root: &Path,
     request: SceneRequest,
     cancelled: impl Fn() -> bool,
     preparation: Option<ff_graphics::preparation::PreparationService>,
-) -> Result<(CpuScene, ClipSchedule)> {
+) -> Result<(CpuScene, ClipSchedule, PreparedAnimations)> {
     let SceneRequest {
         canvas,
         duration_us,
@@ -551,6 +950,7 @@ fn prepare_scene_budgeted(
     let mut assets: BTreeMap<Asset, Option<Arc<Resource>>> = BTreeMap::new();
     let mut layers: BTreeMap<u64, Option<LayerSpec>> = BTreeMap::new();
     let mut events = Vec::new();
+    let mut animations = Vec::new();
     let mut last_at = 0;
     for (index, event) in parsed.into_iter().enumerate() {
         ensure!(!cancelled(), "graphics preparation cancelled");
@@ -564,20 +964,23 @@ fn prepare_scene_budgeted(
             GraphicAction::Take {
                 layer,
                 source,
+                text,
                 high_quality,
+                scale_filter,
+                html_fps,
+                capture_interval_ms,
                 size,
                 crop,
-                position,
+                mut position,
                 opacity,
                 z_index,
                 fade_in,
                 hold,
-                duration,
+                mut duration,
                 fade_out,
-                pause,
-                repeat,
                 source_repeat,
                 source_end,
+                mut animation,
             } => {
                 ensure!(
                     duration.is_none() || hold.is_none(),
@@ -592,33 +995,44 @@ fn prepare_scene_budgeted(
                         "graphics crop must be even and within 2..8192"
                     );
                 }
-                let mut transition = Transition {
-                    fade_in_us: microseconds(fade_in)? as u64,
-                    hold_us: hold
-                        .map(microseconds)
-                        .transpose()?
-                        .map(|value| value as u64),
-                    fade_out_us: microseconds(fade_out)? as u64,
-                    pause_us: microseconds(pause)? as u64,
-                    repeat: match repeat {
-                        Repetitions::Count(count) => Repeat::Count(count),
-                        Repetitions::Keyword(Forever::Forever) => Repeat::Forever,
-                    },
-                };
-                if let Some(duration) = duration {
-                    transition = transition.within(microseconds(duration)? as u64);
-                }
-                transition.validate()?;
-                let remaining = (duration_us - at_us) as u64;
-                let cycle_duration = u128::from(transition.fade_in_us)
-                    + u128::from(transition.hold_us.unwrap_or(0))
-                    + u128::from(transition.fade_out_us);
-                if transition.hold_us.is_none() || cycle_duration > u128::from(remaining) {
-                    transition = transition.within(remaining);
-                }
                 let lowered = source.to_ascii_lowercase();
-                let html = lowered.ends_with(".html") || lowered.ends_with(".htm");
-                let asset_source = if source.contains("://") {
+                let html = graphic_source_is_html(&source);
+                // An explicit filter wins; events predating it keep the
+                // legacy boolean switch mapped onto the same code paths.
+                let filter = scale_filter
+                    .map(ScaleFilter::from)
+                    .unwrap_or_else(|| ScaleFilter::from_quality(high_quality));
+                let frame_rate = html_fps.unwrap_or(DEFAULT_HTML_FPS);
+                let capture_interval_ms =
+                    capture_interval_ms.unwrap_or(DEFAULT_CAPTURE_INTERVAL_MS);
+
+                ensure!(
+                    (MIN_HTML_FPS..=MAX_HTML_FPS).contains(&frame_rate),
+                    "html_fps must be within {MIN_HTML_FPS}..={MAX_HTML_FPS}"
+                );
+                ensure!(
+                    (MIN_CAPTURE_INTERVAL_MS..=MAX_CAPTURE_INTERVAL_MS)
+                        .contains(&capture_interval_ms),
+                    "capture_interval_ms must be within {MIN_CAPTURE_INTERVAL_MS}..={MAX_CAPTURE_INTERVAL_MS}"
+                );
+
+                let capture_interval = Duration::from_millis(capture_interval_ms);
+                let (frame_rate, capture_interval) = if html {
+                    (frame_rate, capture_interval)
+                } else {
+                    (
+                        DEFAULT_HTML_FPS,
+                        Duration::from_millis(DEFAULT_CAPTURE_INTERVAL_MS),
+                    )
+                };
+                let asset_source = if lowered.starts_with("text://") {
+                    ensure!(
+                        text.is_some(),
+                        "A text graphic source requires text settings"
+                    );
+                    let settings_json = serde_json::to_string(text.as_ref().unwrap())?;
+                    Ok(AssetSource::Text(settings_json))
+                } else if source.contains("://") {
                     if lowered.starts_with("http://") || lowered.starts_with("https://") {
                         // A remote source is always rendered as an HTML page.
                         Ok(AssetSource::Remote(source.clone()))
@@ -645,8 +1059,10 @@ fn prepare_scene_budgeted(
                             size,
                             crop,
                             source_repeat: source_repeat.count(),
-                            high_quality,
+                            filter,
                             source_end,
+                            frame_rate,
+                            capture_interval,
                         };
                         if let Some(resource) = assets.get(&asset) {
                             resource.clone()
@@ -683,6 +1099,92 @@ fn prepare_scene_budgeted(
                     layers.entry(layer).or_insert(None);
                     continue;
                 };
+
+                let mut clip_window: Option<ClipWindow> = None;
+                if let Some(settings) = text.as_deref()
+                    && let Some(scroll) = settings.scroll.as_ref()
+                {
+                    let direction = scroll.direction.as_str();
+                    let vertical = matches!(direction, "up" | "down");
+                    let positive = matches!(direction, "left_to_right" | "down");
+
+                    if vertical || matches!(direction, "left_to_right" | "right_to_left") {
+                        let text_size = if vertical {
+                            i64::from(resource.descriptor.height)
+                        } else {
+                            i64::from(resource.descriptor.width)
+                        };
+                        // An explicit size becomes the visible window the text
+                        // scrolls inside; without one, the canvas is the window.
+                        let (window_size, box_origin) = match size {
+                            Some((box_width, box_height)) => {
+                                let width = if vertical {
+                                    i64::from(box_height)
+                                } else {
+                                    i64::from(box_width)
+                                };
+                                let origin = if vertical { position.1 } else { position.0 };
+                                clip_window = Some((position.0, position.1, box_width, box_height));
+                                (width, origin)
+                            }
+                            None => {
+                                let canvas_size = if vertical { canvas.1 } else { canvas.0 };
+                                (i64::from(canvas_size), 0)
+                            }
+                        };
+                        let travel = window_size + text_size;
+                        let signed = if positive { travel } else { -travel };
+                        let speed = u64::from(scroll.speed).max(1) as f64;
+                        let pass_seconds = travel as f64 / speed;
+                        let start = if positive {
+                            i64::from(box_origin) - text_size
+                        } else {
+                            i64::from(box_origin) + window_size
+                        };
+                        let start = start.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                        position = if vertical {
+                            (position.0, start)
+                        } else {
+                            (start, position.1)
+                        };
+
+                        let mut config = animation.as_deref().cloned().unwrap_or_default();
+                        config.continuous = Some(AnimationPart {
+                            preset: if vertical {
+                                "scroll_vertical".to_string()
+                            } else {
+                                "scroll".to_string()
+                            },
+                            duration: pass_seconds,
+                            easing: "linear".to_string(),
+                            distance: signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                        });
+                        animation = Some(Box::new(config));
+
+                        if hold.is_none() && duration.is_none() && scroll.repeat >= 0 {
+                            duration = Some(pass_seconds * scroll.repeat.max(1) as f64);
+                        }
+                    }
+                }
+
+                let mut transition = Transition {
+                    fade_in_us: microseconds(fade_in)? as u64,
+                    hold_us: hold
+                        .map(microseconds)
+                        .transpose()?
+                        .map(|value| value as u64),
+                    fade_out_us: microseconds(fade_out)? as u64,
+                };
+                if let Some(duration) = duration {
+                    transition = transition.within(microseconds(duration)? as u64);
+                }
+                transition.validate()?;
+                let remaining = (duration_us - at_us) as u64;
+                if transition.hold_us.is_none()
+                    || transition.active_duration() > u128::from(remaining)
+                {
+                    transition = transition.within(remaining);
+                }
                 let spec = LayerSpec {
                     id: LayerId(layer),
                     resource: resource.key,
@@ -691,8 +1193,13 @@ fn prepare_scene_budgeted(
                     canvas,
                     position,
                     opacity,
+                    clip: clip_window,
                 };
                 layers.insert(layer, Some(spec));
+                let animation = animation_track(animation.map(|value| *value))?;
+                if animation != AnimationTrack::default() {
+                    animations.push((LayerId(layer), animation));
+                }
 
                 Action::Take {
                     layer: spec,
@@ -752,9 +1259,150 @@ fn prepare_scene_budgeted(
         events.push(Event { at_us, action });
     }
     let resources = assets.into_values().flatten().collect::<Vec<_>>();
-    let schedule = ClipSchedule::compile(duration_us, &events, &resources, Limits::default())?;
+    let mut schedule = ClipSchedule::compile(duration_us, &events, &resources, Limits::default())?;
+    for (layer, animation) in &animations {
+        schedule = schedule.with_animation(*layer, *animation);
+    }
 
-    Ok((renderer, schedule))
+    Ok((renderer, schedule, animations))
+}
+
+fn prepare_text(
+    renderer: &mut CpuScene,
+    key: ResourceKey,
+    settings: &TextGraphicSettings,
+    size: Option<(u32, u32)>,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> Result<Arc<Resource>> {
+    // Scrolling text rasterizes at its natural extents; the placed box is only
+    // the clip window and a crop would truncate the ticker, so it is ignored.
+    // Static text keeps wrapping inside the placed box.
+    let scroll_active = settings
+        .scroll
+        .as_ref()
+        .is_some_and(|scroll| scroll.direction != "none");
+    let (width, height) = if scroll_active {
+        (16384_u32, 8192_u32)
+    } else {
+        let (box_width, box_height) = size.unwrap_or((8192, 8192));
+        (box_width.min(8192), box_height.min(8192))
+    };
+    let text = settings.text.trim();
+    ensure!(!text.is_empty(), "A text graphic must contain text");
+    let style = text_style(settings);
+    let mut bitmap = rasterize_overlay_text_bounded(&style, text, width, height, None)?;
+
+    if let (Some((crop_x, crop_y, crop_width, crop_height)), false) = (crop, scroll_active) {
+        let source_width = bitmap.width;
+        let source_height = bitmap.height;
+        let crop_x = crop_x.min(source_width.saturating_sub(1));
+        let crop_y = crop_y.min(source_height.saturating_sub(1));
+        let crop_width = crop_width.min(source_width.saturating_sub(crop_x));
+        let crop_height = crop_height.min(source_height.saturating_sub(crop_y));
+        let mut cropped = vec![0_u8; crop_width as usize * crop_height as usize * 4];
+        for y in 0..crop_height as usize {
+            let source_start =
+                ((crop_y as usize + y) * source_width as usize + crop_x as usize) * 4;
+            let source_end = source_start + crop_width as usize * 4;
+            let target_start = y * crop_width as usize * 4;
+            cropped[target_start..target_start + crop_width as usize * 4]
+                .copy_from_slice(&bitmap.pixels[source_start..source_end]);
+        }
+        bitmap = StraightRgbaBitmap {
+            pixels: cropped,
+            width: crop_width,
+            height: crop_height,
+        };
+    }
+
+    ensure!(
+        bitmap.width.is_multiple_of(2) && bitmap.height.is_multiple_of(2),
+        "text bitmap dimensions must be even"
+    );
+    renderer.prepare_text_bitmap(key, &bitmap)
+}
+
+fn text_style(settings: &TextGraphicSettings) -> TextStyle {
+    let text_color = parse_text_color(&settings.text_color, settings.text_opacity);
+    let background = settings.background.as_ref().map(|background| {
+        let color = parse_text_color(&background.color, background.opacity);
+        ff_graphics::style::TextBackgroundConfig {
+            color,
+            padding: background.padding,
+        }
+    });
+    let scroll = settings.scroll.as_ref().map_or(TextScroll::None, |scroll| {
+        match scroll.direction.as_str() {
+            "left_to_right" => TextScroll::LeftToRight {
+                pixels_per_second: scroll.speed,
+            },
+            "right_to_left" => TextScroll::RightToLeft {
+                pixels_per_second: scroll.speed,
+            },
+            _ => TextScroll::None,
+        }
+    });
+
+    TextStyle {
+        font_family: settings.font_family.clone(),
+        font_weight: text_weight(&settings.font_weight),
+        font_size: settings.font_size,
+        line_spacing: settings.line_spacing,
+        text_color,
+        opacity: 1.0,
+        position_x: TextPosition::Pixels(0),
+        position_y: TextPosition::Pixels(0),
+        background,
+        scroll,
+        scroll_repeat: settings.scroll.as_ref().map_or(-1, |scroll| scroll.repeat),
+        fade_in_seconds: 0.0,
+        fade_out_seconds: 0.0,
+    }
+}
+
+fn text_weight(weight: &Option<String>) -> TextWeight {
+    match weight.as_deref() {
+        Some("semibold") => TextWeight::Semibold,
+        Some("bold") => TextWeight::Bold,
+        _ => TextWeight::Normal,
+    }
+}
+
+fn parse_text_color(color: &str, opacity: f64) -> RgbaColor {
+    let hex = color.trim().trim_start_matches('#');
+    let mut rgb = [255_u8; 3];
+    if hex.len() == 6
+        && let Ok(value) = u32::from_str_radix(hex, 16)
+    {
+        rgb = [
+            ((value >> 16) & 0xff) as u8,
+            ((value >> 8) & 0xff) as u8,
+            (value & 0xff) as u8,
+        ];
+    }
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    RgbaColor {
+        r: rgb[0],
+        g: rgb[1],
+        b: rgb[2],
+        a: alpha,
+    }
+}
+
+fn graphic_source_is_html(source: &str) -> bool {
+    let lowered = source.to_ascii_lowercase();
+
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        return true;
+    }
+
+    let path = source
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(source)
+        .to_ascii_lowercase();
+
+    path.ends_with(".html") || path.ends_with(".htm")
 }
 
 /// Opens regular local files through non-nesting demuxers with bounded decoded storage. The channel
@@ -767,13 +1415,28 @@ fn prepare_source(
     browser: Option<&Path>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Arc<Resource>> {
+    if let AssetSource::Text(settings) = &asset.source {
+        let settings: TextGraphicSettings = serde_json::from_str(settings)?;
+        return prepare_text(renderer, key, &settings, asset.size, asset.crop);
+    }
     if asset.html {
         let target = match &asset.source {
             AssetSource::Local(path) => HtmlTarget::File(path),
             AssetSource::Remote(url) => HtmlTarget::Url(url),
+            AssetSource::Text(_) => {
+                return Err(anyhow!("text graphic sources are prepared separately"));
+            }
         };
 
-        return renderer.prepare_html(key, target, asset.size, asset.crop, browser, cancelled);
+        return renderer.prepare_html(
+            key,
+            target,
+            asset.size,
+            asset.crop,
+            HtmlRenderOptions::new(asset.frame_rate as i32, asset.capture_interval),
+            browser,
+            cancelled,
+        );
     }
     let AssetSource::Local(path) = &asset.source else {
         return Err(anyhow!("remote graphic sources must use http or https"));
@@ -782,19 +1445,13 @@ fn prepare_source(
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
     {
-        return renderer.prepare_png_with_quality(
-            key,
-            path,
-            asset.size,
-            asset.crop,
-            asset.high_quality,
-        );
+        return renderer.prepare_png_with_filter(key, path, asset.size, asset.crop, asset.filter);
     }
     renderer.prepare_animation(
         key,
         path,
         AnimationOptions {
-            high_quality: asset.high_quality,
+            filter: asset.filter,
             size: asset.size,
             crop: asset.crop,
             repeat,
@@ -838,20 +1495,172 @@ mod tests {
     }
 
     #[test]
-    fn source_reuse_separates_scaling_quality_and_legacy_events_default_to_high() {
+    fn text_source_prepares_a_native_bitmap_layer() {
+        let schedule = compile(
+            json!([{
+                "at": 0,
+                "action": "take",
+                "layer": 1,
+                "source": "text://",
+                "text": {
+                    "text": "Hello",
+                    "font_family": null,
+                    "font_weight": "bold",
+                    "font_size": 24.0,
+                    "line_spacing": 4.0,
+                    "text_color": "#ffffff",
+                    "text_opacity": 1.0,
+                    "background": null,
+                    "scroll": null,
+                    "use_filename": false,
+                    "filename_regex": null
+                }
+            }]),
+            1_000_000,
+        )
+        .unwrap();
+
+        let layers = &schedule.frame_at(Some(0)).unwrap().scene.layers;
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].spec.id, LayerId(1));
+        assert_eq!(layers[0].spec.position, (0, 0));
+    }
+
+    #[test]
+    fn text_source_requires_text_settings_and_rejects_empty_text() {
+        assert!(
+            compile(
+                json!([{"at":0,"action":"take","layer":1,"source":"text://"}]),
+                1_000_000,
+            )
+            .is_err()
+        );
+        assert!(
+            compile(
+                json!([{
+                    "at": 0,
+                    "action": "take",
+                    "layer": 1,
+                    "source": "text://",
+                    "text": {
+                        "text": " ",
+                        "font_family": null,
+                        "font_weight": "normal",
+                        "font_size": 24.0,
+                        "line_spacing": 4.0,
+                        "text_color": "#ffffff",
+                        "text_opacity": 1.0,
+                        "background": null,
+                        "scroll": null,
+                        "use_filename": false,
+                        "filename_regex": null
+                    }
+                }]),
+                1_000_000,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn animation_parser_accepts_all_runtime_presets_and_easings() {
+        let config: AnimationConfig = serde_json::from_value(json!({
+            "in": {"preset": "zoom_in", "duration": 0.25, "easing": "ease_out_back", "distance": 30},
+            "continuous": {"preset": "pulse", "duration": 1.0, "easing": "ease_in_out_sine", "distance": 10},
+            "out": {"preset": "slide_fade_down", "duration": 0.5, "easing": "ease_out_bounce"}
+        }))
+        .unwrap();
+        let track = animation_track(Some(config)).unwrap();
+
+        assert_eq!(track.in_animation.preset, AnimationPreset::ZoomIn);
+        assert_eq!(track.in_animation.easing, Easing::EaseOutBack);
+        assert_eq!(track.in_animation.distance, 30);
+        assert_eq!(track.continuous.preset, AnimationPreset::Pulse);
+        assert_eq!(track.continuous.easing, Easing::EaseInOutSine);
+        assert_eq!(track.out_animation.preset, AnimationPreset::SlideFadeDown);
+        assert_eq!(track.out_animation.easing, Easing::EaseOutBounce);
+        assert!(
+            animation_part(Some(AnimationPart {
+                preset: "bounce".into(),
+                duration: 1.0,
+                easing: "linear".into(),
+                distance: 0,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn source_reuse_separates_scaling_filters_and_legacy_events_default_to_bilinear() {
         let schedule = compile(json!([
             {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[64,36]},
             {"at":0,"action":"take","layer":2,"source":"lower-third.png","size":[64,36],"high_quality":false},
-            {"at":0,"action":"take","layer":3,"source":"lower-third.png","size":[64,36],"high_quality":true}
+            {"at":0,"action":"take","layer":3,"source":"lower-third.png","size":[64,36],"scale_filter":"fast"},
+            {"at":0,"action":"take","layer":4,"source":"lower-third.png","size":[64,36],"scale_filter":"bicubic"},
+            {"at":0,"action":"take","layer":5,"source":"lower-third.png","size":[64,36],"high_quality":true}
         ]), 1_000_000).unwrap();
         let frame = schedule.frame_at(Some(0)).unwrap();
         let layers = &frame.scene.layers;
-        assert_eq!(layers.len(), 3);
-        assert_eq!(layers[0].resource.key, layers[2].resource.key);
+
+        assert_eq!(layers.len(), 5);
+        // Omitted and legacy-true events keep the default bilinear asset.
+        assert_eq!(layers[0].resource.key, layers[4].resource.key);
+        // Legacy-false and explicit-fast share the same fast asset.
+        assert_eq!(layers[1].resource.key, layers[2].resource.key);
         assert_ne!(layers[0].resource.key, layers[1].resource.key);
+        assert_ne!(layers[0].resource.key, layers[3].resource.key);
+        assert_ne!(layers[1].resource.key, layers[3].resource.key);
+
+        assert!(compile(json!([
+            {"at":0,"action":"take","layer":1,"source":"lower-third.png","scale_filter":"sharp"}
+        ]), 1_000_000).is_err());
         assert!(compile(json!([
             {"at":0,"action":"take","layer":1,"source":"lower-third.png","high_quality":"false"}
         ]), 1_000_000).is_err());
+    }
+
+    #[test]
+    fn html_timing_fields_are_validated_and_ignored_for_non_html_assets() {
+        let schedule = compile(
+            json!([
+                {"at":0,"action":"take","layer":1,"source":"lower-third.png","html_fps":30,"capture_interval_ms":200},
+                {"at":0,"action":"take","layer":2,"source":"lower-third.png","html_fps":120,"capture_interval_ms":16},
+                {"at":0,"action":"take","layer":3,"source":"lower-third.png"}
+            ]),
+            1_000_000,
+        )
+        .unwrap();
+        let layers = &schedule.frame_at(Some(0)).unwrap().scene.layers;
+
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[0].resource.key, layers[1].resource.key);
+        assert_eq!(layers[1].resource.key, layers[2].resource.key);
+
+        for event in [
+            json!({"html_fps": 0}),
+            json!({"html_fps": 121}),
+            json!({"capture_interval_ms": 15}),
+            json!({"capture_interval_ms": 1001}),
+        ] {
+            let mut take =
+                json!({"at": 0, "action": "take", "layer": 1, "source": "lower-third.png"});
+            take.as_object_mut()
+                .unwrap()
+                .extend(event.as_object().unwrap().clone());
+            assert!(compile(json!([take]), 1_000_000).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_and_query_suffixed_sources_are_classified_as_html() {
+        assert!(graphic_source_is_html("https://example.invalid/overlay"));
+        assert!(graphic_source_is_html(
+            "https://example.invalid/overlay?token=abc#fragment"
+        ));
+        assert!(graphic_source_is_html("overlay.html?token=abc"));
+        assert!(graphic_source_is_html("OVERLAY.HTM#fragment"));
+        assert!(!graphic_source_is_html("clip.mp4?token=abc"));
+        assert!(!graphic_source_is_html("ftp://example.invalid/overlay"));
     }
 
     #[test]
@@ -898,7 +1707,7 @@ mod tests {
     #[test]
     fn animated_sources_retake_reuse_and_source_repeat_are_independent_from_fades() {
         let schedule = compile(json!([
-            {"at":0,"action":"take","layer":1,"source":"animated-logo.gif","size":[16,16],"source_repeat":2,"source_end":"hold_last","fade_in":0.1,"hold":0.2,"fade_out":0.1,"pause":0.1,"repeat":2},
+            {"at":0,"action":"take","layer":1,"source":"animated-logo.gif","size":[16,16],"source_repeat":2,"source_end":"hold_last","fade_in":0.1,"hold":0.2,"fade_out":0.1},
             {"at":1,"action":"take","layer":1,"source":"animated-logo.gif","size":[16,16],"source_repeat":2,"source_end":"hold_last"},
             {"at":2,"action":"take","layer":2,"source":"animated-logo-video.mkv","size":[16,16],"source_repeat":"forever"}
         ]), 4_000_000).unwrap();
@@ -921,15 +1730,15 @@ mod tests {
     }
 
     #[test]
-    fn repeated_lower_third_and_retakes_reuse_the_asset_and_preserve_timing() {
+    fn lower_third_and_retakes_reuse_the_asset_and_preserve_timing() {
         let schedule = compile(json!([
-            {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"opacity":0.5,"fade_in":1,"hold":1,"fade_out":1,"repeat":2},
+            {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"opacity":0.5,"fade_in":1,"hold":1,"fade_out":1},
             {"at":7,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"opacity":0.5,"fade_out":0.5},
             {"at":7.5,"action":"update","layer":1,"opacity":0.25,"z_index":5,"position":[20,30]},
             {"at":8,"action":"stop","layer":1}
         ]), 10_000_000).unwrap();
         assert_eq!(opacity(&schedule, 0.5), Some(0.25));
-        assert_eq!(opacity(&schedule, 3.5), Some(0.25));
+        assert_eq!(opacity(&schedule, 3.5), None);
         assert_eq!(opacity(&schedule, 6.0), None);
         assert_eq!(opacity(&schedule, 7.0), Some(0.5));
         assert_eq!(opacity(&schedule, 8.25), Some(0.125));
@@ -945,39 +1754,29 @@ mod tests {
     }
 
     #[test]
-    fn forever_ends_at_clip_boundary_and_late_events_do_not_load_assets() {
+    fn finite_hold_ends_before_clip_boundary_and_late_events_do_not_load_assets() {
         let schedule = compile(json!([
-            {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"fade_in":0.5,"hold":0.5,"repeat":"forever"},
+            {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"fade_in":0.5,"hold":0.5,"fade_out":0.5},
             {"at":20,"action":"take","layer":2,"source":"does-not-exist.png"}
         ]), 10_000_000).unwrap();
-        assert_eq!(opacity(&schedule, 9.25), Some(0.5));
+        assert_eq!(opacity(&schedule, 0.75), Some(1.0));
+        assert_eq!(opacity(&schedule, 1.5), None);
+        assert_eq!(opacity(&schedule, 9.25), None);
         assert!(schedule.frame_at(Some(10_000_000)).is_none());
     }
 
     #[test]
-    fn json_pause_leaves_gaps_and_allows_retaking_immediately_after_the_final_exit() {
+    fn retake_after_finite_exit_preserves_control_updates() {
         let schedule = compile(json!([
-            {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"fade_in":0.25,"hold":0.5,"fade_out":0.25,"pause":2,"repeat":2},
-            {"at":2,"action":"update","layer":1,"z_index":3},
-            {"at":4,"action":"take","layer":1,"source":"lower-third.png","size":[8,4]}
+            {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"fade_in":0.25,"hold":0.5,"fade_out":0.25},
+            {"at":2,"action":"take","layer":1,"source":"lower-third.png","size":[8,4]},
+            {"at":2.1,"action":"update","layer":1,"z_index":3}
         ]), 8_000_000).unwrap();
         assert_eq!(opacity(&schedule, 0.125), Some(0.5));
         assert_eq!(opacity(&schedule, 1.0), None);
-        assert_eq!(opacity(&schedule, 2.9), None);
-        assert_eq!(opacity(&schedule, 3.125), Some(0.5));
-        assert_eq!(opacity(&schedule, 4.0), Some(1.0));
-        let forever = compile(json!([
-            {"at":0,"action":"take","layer":1,"source":"lower-third.png","size":[8,4],"hold":1,"pause":2,"repeat":"forever"}
-        ]), 10_000_000).unwrap();
-        assert_eq!(opacity(&forever, 1.0), None);
-        assert_eq!(opacity(&forever, 3.0), Some(1.0));
-        assert!(
-            compile(
-                json!([{"at":0,"action":"take","layer":1,"source":"missing.png","pause":-1}]),
-                1_000_000
-            )
-            .is_err()
-        );
+        assert_eq!(opacity(&schedule, 2.0), Some(1.0));
+        let updated = schedule.frame_at(Some(2_100_000)).unwrap();
+        assert_eq!(updated.scene.layers[0].spec.z, 3);
     }
 
     #[test]
@@ -1082,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_times_repeats_and_event_budgets_are_rejected_before_loading() {
+    fn bad_times_source_repeats_and_event_budgets_are_rejected_before_loading() {
         assert!(microseconds(f64::NAN).is_err());
         assert!(microseconds(f64::INFINITY).is_err());
         assert!(microseconds(-1.0).is_err());
@@ -1095,8 +1894,8 @@ mod tests {
             )
             .is_err()
         );
-        for repeat in [json!(0), json!(-1), json!("unknown"), json!("forever")] {
-            assert!(compile(json!([{"at":0,"action":"take","layer":1,"source":"missing.png","repeat":repeat}]), 1_000_000).is_err());
+        for repeat in [json!(0), json!(-1), json!("unknown")] {
+            assert!(compile(json!([{"at":0,"action":"take","layer":1,"source":"missing.png","source_repeat":repeat}]), 1_000_000).is_err());
         }
         assert!(
             compile(
@@ -1125,7 +1924,7 @@ mod tests {
         let preparer = GraphicsPreparer::new();
         assert!(
             preparer
-                .for_clip(&Media::default(), &root(), (1280, 720), 1, None)
+                .for_clip(&Media::default(), &root(), (1280, 720), 1, None, None)
                 .is_none()
         );
         assert_eq!(preparer.active.available_permits(), 2);
@@ -1136,10 +1935,10 @@ mod tests {
             graphics: Some(Arc::new(json!([{"at":0,"action":"clear_all"}]))),
             ..Media::default()
         };
-        let pending = preparer.for_clip(&node, &root(), (1280, 720), 1, None);
+        let pending = preparer.for_clip(&node, &root(), (1280, 720), 1, None, None);
         assert!(pending.is_some());
         assert!(preparer.state.lock().unwrap().pending.is_some());
-        preparer.for_clip(&Media::default(), &root(), (1280, 720), 1, None);
+        preparer.for_clip(&Media::default(), &root(), (1280, 720), 1, None, None);
         assert!(preparer.state.lock().unwrap().pending.is_none());
     }
 

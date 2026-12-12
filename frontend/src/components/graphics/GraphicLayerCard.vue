@@ -3,7 +3,11 @@ import { computed, ref, watch } from 'vue'
 import { cloneDeep } from 'es-toolkit/object'
 import { isEqual } from 'es-toolkit/predicate'
 import { useI18n } from 'vue-i18n'
-import { validateGraphicEvents, type GraphicEvent } from '@/composables/playlistGraphics'
+import {
+    graphicSourceIsHtml,
+    validateGraphicEvents,
+    type GraphicEvent,
+} from '@/composables/playlistGraphics'
 import type { BrowserLoader } from '@/composables/fileBrowser'
 import type { ManualGraphicLayer } from '@/composables/manualGraphics'
 import PlaylistGraphicsEditor from './PlaylistGraphicsEditor.vue'
@@ -23,6 +27,7 @@ const draft = ref<GraphicEvent[]>([cloneDeep(props.layer.settings)])
 const baseline = ref(cloneDeep([props.layer.name, props.layer.settings]))
 const dirty = computed(() => !isEqual([name.value, draft.value[0]], baseline.value))
 const valid = computed(() => validateGraphicEvents(draft.value).length === 0)
+const isHtml = computed(() => graphicSourceIsHtml(props.layer.settings?.source))
 
 watch(
     () => JSON.stringify([props.layer.name, props.layer.settings]),
@@ -41,6 +46,21 @@ function reset() {
 function save(action: 'save' | 'take') {
     emit('command', { action, layer: props.layer.layer, name: name.value, settings: draft.value[0] })
 }
+
+function statusClass(layer: ManualGraphicLayer) {
+    if (layer.error) return 'badge-error'
+    if (layer.running && !layer.active) return 'badge-warning'
+    return layer.active ? 'badge-success' : 'badge-ghost'
+}
+
+function statusLabel(layer: ManualGraphicLayer) {
+    if (layer.error) return t('graphicsPage.layerError')
+    if (layer.running && !layer.active) return t('graphicsPage.startedNotRendering')
+
+    return t(
+        layer.running ? (layer.visible ? 'graphicsPage.started' : 'graphicsPage.hidden') : 'graphicsPage.layerStopped',
+    )
+}
 </script>
 
 <template>
@@ -49,16 +69,8 @@ function save(action: 'save' | 'take') {
             <span class="min-w-0 break-words">{{
                 layer.name || t('graphicsPage.unnamedLayer', { id: layer.layer })
             }}</span>
-            <span class="badge badge-sm" :class="layer.active ? 'badge-success' : 'badge-ghost'">
-                {{
-                    t(
-                        layer.running
-                            ? layer.visible
-                                ? 'graphicsPage.started'
-                                : 'graphicsPage.hidden'
-                            : 'graphicsPage.layerStopped',
-                    )
-                }}
+            <span class="badge badge-sm" :class="statusClass(layer)" :title="layer.error || undefined">
+                {{ statusLabel(layer) }}
             </span>
             <span v-if="dirty" class="text-xs text-warning">{{ t('graphicsPage.unsaved') }}</span>
             <span class="flex flex-wrap gap-2 ml-auto">
@@ -79,6 +91,15 @@ function save(action: 'save' | 'take') {
                     "
                 >
                     {{ t('graphicsPage.toggle') }}
+                </button>
+                <button
+                    v-if="isHtml"
+                    class="btn btn-xs"
+                    :disabled="busy || !layer.running"
+                    :title="t('graphicsPage.reload')"
+                    @click.stop.prevent="emit('command', { action: 'reload', layer: layer.layer })"
+                >
+                    {{ t('graphicsPage.reload') }}
                 </button>
                 <button
                     class="btn btn-xs btn-error"
@@ -124,8 +145,6 @@ function save(action: 'save' | 'take') {
                                 position: draft[0]?.position,
                                 opacity: draft[0]?.opacity,
                                 z_index: draft[0]?.z_index,
-                                fade_in: draft[0]?.fade_in ?? 0,
-                                fade_out: draft[0]?.fade_out ?? 0,
                             })
                         "
                     >

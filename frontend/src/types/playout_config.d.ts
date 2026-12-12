@@ -4,7 +4,28 @@ export type Audio = { volume: number, loudness_scope: "all" | "live" | "off", co
 
 export type EncodingSource = "hls_variant" | "stream" | "encode";
 
+export type EpgRule = { id: string, enabled: boolean, match: EpgRuleMatch, title: string, };
+
+export type EpgRuleField = "basename" | "path" | "title";
+
+export type EpgRuleMatch = { field: EpgRuleField, pattern: string, };
+
+/**
+ * Per-channel EPG grouping rules. These are export-only: consecutive media
+ * items matching the same enabled rule are collapsed into one programme with
+ * the rule title (see the EPG export in the player).
+ */
+export type EpgRules = { enable: boolean, rules: Array<EpgRule>, };
+
 export type General = { stop_threshold: number, };
+
+export type GraphicsAutomation = { enable: boolean, rules: Array<GraphicsAutomationRule>, };
+
+export type GraphicsAutomationField = "basename" | "path" | "title" | "ad";
+
+export type GraphicsAutomationMatch = { field: GraphicsAutomationField, pattern: string, };
+
+export type GraphicsAutomationRule = { id: string, enabled: boolean, match: GraphicsAutomationMatch, graphics: Array<unknown>, };
 
 export type Ingest = { listeners: Array<LiveInput>, };
 
@@ -53,7 +74,7 @@ export type Playlist = { day_start: string, length: string, infinit: boolean, };
  *
  * This we init ones, when ffplayout is starting and use them globally in the hole program.
  */
-export type PlayoutConfig = { general: General, mail: Mail, notification: Notification, logging: Logging, processing: Processing, audio: Audio, ingest: Ingest, playlist: Playlist, storage: Storage, text: Text, task: Task, recording: Recording, output: Output, program: ProgramFormat | null, outputs: Array<Output>, };
+export type PlayoutConfig = { general: General, mail: Mail, notification: Notification, logging: Logging, processing: Processing, audio: Audio, ingest: Ingest, playlist: Playlist, storage: Storage, task: Task, graphics_automation: GraphicsAutomation, epg_rules: EpgRules, recording: Recording, output: Output, program: ProgramFormat | null, outputs: Array<Output>, };
 
 export type ProcessMode = "folder" | "playlist" | "rundown";
 
@@ -72,5 +93,3 @@ export type Storage = { filler: string, extensions: Array<string>, shuffle: bool
 export type StreamType = "rtmp" | "srt" | "udp" | "custom";
 
 export type Task = { enable: boolean, path: string, };
-
-export type Text = { preset_id: number | null, };

@@ -96,34 +96,6 @@ declare global {
         recording: OutputCodecOptions
     }
 
-    interface TextPreset {
-        id: number
-        channel_id: number
-        persistent: boolean
-        name: string
-        text: string
-        use_filename: boolean
-        font_family: string
-        font_weight: 'normal' | 'semibold' | 'bold'
-        filename_regex: string
-        position_x: string
-        position_y: string
-        font_size: number
-        line_spacing: number
-        text_color: string
-        text_opacity: number
-        background_enabled: boolean
-        background_color: string
-        background_opacity: number
-        background_padding: number
-        opacity: number
-        scroll_direction: 'none' | 'left_to_right' | 'right_to_left'
-        scroll_speed: number
-        scroll_repeat: number
-        fade_in_seconds: number
-        fade_out_seconds: number
-    }
-
     interface Token {
         access: string
         refresh: string
@@ -195,6 +167,10 @@ declare global {
         out: number
         ad?: boolean
         overtime?: boolean
+        /** Rundown-mode extras edited in the shared source dialog. */
+        custom_filter?: string
+        note?: string | null
+        color?: string | null
     }
 
     interface FileObject {
@@ -293,6 +269,10 @@ declare global {
         ad: boolean
         custom_filter: string
         audio: string
+        /** Operator annotation shown under the row title. */
+        note?: string | null
+        /** Color code from the fixed rundown palette; null is uncolored. */
+        color?: string | null
         begin_epoch: number
         end_epoch: number
         played: boolean

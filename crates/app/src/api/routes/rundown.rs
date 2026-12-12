@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     Json,
     body::Bytes,
@@ -30,6 +32,36 @@ fn epoch_now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
+/// Fixed operator color palette for rundown rows; empty/absent is uncolored.
+const RUNDOWN_COLORS: [&str; 6] = ["red", "orange", "amber", "lime", "cyan", "violet"];
+
+/// Normalize an incoming color: empty clears, anything else must name a palette color.
+fn validated_color(color: Option<String>) -> Result<Option<String>, ServiceError> {
+    let Some(color) = color.filter(|color| !color.is_empty()) else {
+        return Ok(None);
+    };
+
+    if !RUNDOWN_COLORS.contains(&color.as_str()) {
+        return Err(ServiceError::BadRequest(format!(
+            "Rundown color must be one of: {}",
+            RUNDOWN_COLORS.join(", ")
+        )));
+    }
+
+    Ok(Some(color))
+}
+
+/// Normalize an incoming note: empty clears, length stays bounded.
+fn validated_note(note: Option<String>) -> Result<Option<String>, ServiceError> {
+    if note.as_ref().is_some_and(|note| note.len() > 500) {
+        return Err(ServiceError::BadRequest(
+            "Rundown note is limited to 500 characters".to_string(),
+        ));
+    }
+
+    Ok(note.filter(|note| !note.is_empty()))
+}
+
 /// Payload for inserting a rundown item. `after_position` anchors the insert
 /// (`None` appends at the end); `seek` is the media "in" point.
 #[derive(Debug, Deserialize)]
@@ -51,6 +83,20 @@ pub struct NewRundownItem {
     pub custom_filter: Option<String>,
     #[serde(default)]
     pub audio: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Payload for inserting several rundown items at once. All items land
+/// consecutively after `after_position` (`None` appends at the end).
+#[derive(Debug, Deserialize)]
+pub struct NewRundownItems {
+    #[serde(default)]
+    pub items: Vec<NewRundownItem>,
+    #[serde(default)]
+    pub after_position: Option<i64>,
 }
 
 /// Payload for trimming/editing an existing rundown item.
@@ -68,6 +114,10 @@ pub struct EditRundownItem {
     pub custom_filter: Option<String>,
     #[serde(default)]
     pub audio: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +130,13 @@ pub struct MoveRundownItem {
 #[derive(Debug, Deserialize)]
 pub struct JumpRundownItem {
     pub item_id: i64,
+}
+
+/// Payload for deleting several rundown items in one request.
+#[derive(Debug, Deserialize)]
+pub struct DeleteRundownItems {
+    #[serde(default)]
+    pub item_ids: Vec<i64>,
 }
 
 /// Payload for probing a source and deriving validated trim values without
@@ -160,6 +217,8 @@ fn parse_m3u(text: &str) -> Vec<NewRundownItem> {
                 ad: None,
                 custom_filter: None,
                 audio: None,
+                note: None,
+                color: None,
             });
 
             pending = M3uEntry::default();
@@ -213,6 +272,10 @@ pub struct RundownItemOut {
     pub ad: bool,
     pub custom_filter: String,
     pub audio: String,
+    /// Operator annotation shown under the row title.
+    pub note: Option<String>,
+    /// Color code from the fixed rundown palette; empty/NULL is uncolored.
+    pub color: Option<String>,
     /// Absolute UTC epoch second this item is scheduled to start.
     pub begin_epoch: f64,
     /// Absolute UTC epoch second this item is scheduled to end.
@@ -290,6 +353,8 @@ fn with_timeline(state: &RundownState, items: Vec<RundownItem>) -> RundownQueue 
                 ad: item.ad,
                 custom_filter: item.custom_filter,
                 audio: item.audio,
+                note: item.note,
+                color: item.color,
                 begin_epoch: begins[index],
                 end_epoch: begins[index] + item_duration,
                 played,
@@ -503,6 +568,8 @@ pub async fn add_rundown_item(
         ad: data.ad.unwrap_or(false),
         custom_filter: data.custom_filter.unwrap_or_default(),
         audio: data.audio.unwrap_or_default(),
+        note: validated_note(data.note)?,
+        color: validated_color(data.color)?,
         created_at: 0,
         updated_at: None,
     };
@@ -519,6 +586,65 @@ pub async fn add_rundown_item(
         .find(|item| item.id == inserted.id)
         .ok_or(ServiceError::InternalServerError)
         .map(Json)
+}
+
+/// **Insert several rundown items at once**
+///
+/// Every source is probed like a single insert; the block lands
+/// consecutively after `after_position` in one request and one transaction.
+///
+/// ```BASH
+/// curl -X POST http://127.0.0.1:8787/api/rundown/1/items
+/// -H 'Content-Type: application/json' -H 'Authorization: Bearer <TOKEN>'
+/// --data '{"after_position": 3, "items": [{"source": "/media/a.mp4"}, {"source": "/media/b.mp4"}]}'
+/// ```
+pub async fn add_rundown_items(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Json(data): Json<NewRundownItems>,
+) -> Result<Json<RundownQueue>, ServiceError> {
+    ensure_rundown_auth(&user, &details, id)?;
+
+    if data.items.is_empty() {
+        return Err(ServiceError::BadRequest("No items provided".to_string()));
+    }
+
+    // Validates that the channel exists.
+    let _manager = channel_manager(&state, id).await?;
+
+    let mut items = Vec::with_capacity(data.items.len());
+
+    for entry in &data.items {
+        let source = absolute_source(&entry.source);
+        let (seek, out, duration) =
+            probe_rundown_source(&source, entry.seek, entry.out, entry.duration).await?;
+
+        items.push(RundownItem {
+            id: 0,
+            channel_id: id,
+            position: 0,
+            source,
+            seek,
+            out,
+            duration,
+            duration_audio: 0.0,
+            title: entry.title.clone(),
+            ad: entry.ad.unwrap_or(false),
+            custom_filter: entry.custom_filter.clone().unwrap_or_default(),
+            audio: entry.audio.clone().unwrap_or_default(),
+            note: validated_note(entry.note.clone())?,
+            color: validated_color(entry.color.clone())?,
+            created_at: 0,
+            updated_at: None,
+        });
+    }
+
+    handles::insert_rundown_items(&state.pool, id, data.after_position, &items).await?;
+    handles::bump_rundown_revision(&state.pool, id).await?;
+
+    Ok(Json(build_queue(&state.pool, id).await?))
 }
 
 /// **Edit a rundown item (trim in/out, title, etc.)**
@@ -565,6 +691,14 @@ pub async fn edit_rundown_item(
 
     if let Some(audio) = data.audio {
         item.audio = audio;
+    }
+
+    if let Some(note) = data.note {
+        item.note = validated_note(Some(note))?;
+    }
+
+    if let Some(color) = data.color {
+        item.color = validated_color(Some(color))?;
     }
 
     if item.out <= item.seek {
@@ -712,6 +846,112 @@ pub async fn delete_rundown_item(
     ))
 }
 
+/// **Delete several rundown items at once**
+///
+/// One request removes the whole selection; when the live item is among
+/// them, playback jumps to the next surviving item like a single delete.
+///
+/// ```BASH
+/// curl -X DELETE http://127.0.0.1:8787/api/rundown/1/items
+/// -H 'Content-Type: application/json' -H 'Authorization: Bearer <TOKEN>'
+/// --data '{"item_ids": [4, 7, 9]}'
+/// ```
+pub async fn delete_rundown_items(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Json(data): Json<DeleteRundownItems>,
+) -> Result<Json<serde_json::Value>, ServiceError> {
+    ensure_rundown_auth(&user, &details, id)?;
+
+    let manager = channel_manager(&state, id).await?;
+
+    let queue_state = handles::select_rundown_state(&state.pool, id).await;
+    let deleting: HashSet<i64> = data.item_ids.iter().copied().collect();
+    let head_item_id = queue_state
+        .head_item_id
+        .filter(|head| deleting.contains(head));
+    let is_head = head_item_id.is_some();
+
+    let successor = if let Some(head) = head_item_id {
+        // The first surviving item after the head keeps playback going.
+        handles::select_rundown_items(&state.pool, id, None)
+            .await?
+            .iter()
+            .skip_while(|item| item.id != head)
+            .skip(1)
+            .find(|item| !deleting.contains(&item.id))
+            .map(|item| item.id)
+    } else {
+        None
+    };
+
+    let update = async {
+        handles::delete_rundown_items(&state.pool, id, &data.item_ids).await?;
+
+        if is_head {
+            // The live item is gone: jump to the successor, or park the
+            // cursor on the last remaining (already played) item.
+            match successor {
+                Some(next_item) => {
+                    handles::set_rundown_head(
+                        &state.pool,
+                        id,
+                        Some(next_item),
+                        epoch_now(),
+                        false,
+                        true,
+                    )
+                    .await?;
+                }
+                None => {
+                    let remaining = handles::select_rundown_items(&state.pool, id, None).await?;
+
+                    match remaining.last() {
+                        Some(last) => {
+                            handles::set_rundown_head(
+                                &state.pool,
+                                id,
+                                Some(last.id),
+                                epoch_now(),
+                                true,
+                                false,
+                            )
+                            .await?;
+                        }
+                        None => {
+                            handles::set_rundown_head(
+                                &state.pool,
+                                id,
+                                None,
+                                epoch_now(),
+                                true,
+                                false,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+        }
+
+        handles::bump_rundown_revision(&state.pool, id).await?;
+
+        Ok(())
+    };
+
+    if is_head {
+        change_cursor_and_interrupt(&manager, update).await?;
+    } else {
+        update.await?;
+    }
+
+    Ok(Json(
+        serde_json::json!({ "revision": handles::select_rundown_state(&state.pool, id).await.revision }),
+    ))
+}
+
 /// **Replace the whole rundown queue**
 ///
 /// Used to import a playlist. The body is playlist JSON (engine format with
@@ -761,6 +1001,9 @@ pub async fn replace_rundown_queue(
             ad: entry.ad.unwrap_or(false),
             custom_filter: entry.custom_filter.clone().unwrap_or_default(),
             audio: entry.audio.clone().unwrap_or_default(),
+            // Imported sources start unannotated; note/color are operator metadata.
+            note: None,
+            color: None,
             created_at: 0,
             updated_at: None,
         });

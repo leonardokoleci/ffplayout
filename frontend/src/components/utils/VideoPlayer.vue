@@ -13,6 +13,7 @@ import '@videojs/html/media/hlsjs-video'
 defineOptions({ name: 'VideoPlayback' })
 
 const props = withDefaults(defineProps<{ src: string; type?: string; live?: boolean }>(), { live: false })
+const emit = defineEmits<{ latency: [milliseconds: number | null] }>()
 const media = shallowRef<HTMLVideoElement | HlsJsVideoElement>()
 const generation = shallowRef(0)
 const hls = computed(() => /mpegurl/i.test(props.type ?? '') || /\.m3u8(?:[?#]|$)/i.test(props.src))
@@ -180,10 +181,17 @@ function attachPreviewDiagnostics(element: PreviewMedia | undefined) {
     syncEngine()
     const enginePoll = setInterval(syncEngine, 500)
     const snapshot = setInterval(() => previewLog('snapshot', previewState(element)), 1000)
+    const latencyPoll = setInterval(() => {
+        const engine = previewElement(element)?.engine
+        const latency = engine && !element.paused ? Math.max(0, engine.latency) * 1000 : 0
+        emit('latency', Number.isFinite(latency) ? latency : 0)
+    }, 250)
 
     detachPreview = () => {
         clearInterval(enginePoll)
         clearInterval(snapshot)
+        clearInterval(latencyPoll)
+        emit('latency', 0)
         for (const [name, handler] of listeners) element.removeEventListener(name, handler)
     }
 }

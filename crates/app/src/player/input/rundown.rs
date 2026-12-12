@@ -203,6 +203,32 @@ impl RundownSource {
         Some(self.current_node.clone())
     }
 
+    /// Rebuild the queue from its first item, so a drained queue starts over
+    /// from the beginning in loop mode. Returns `false` when the queue is
+    /// empty, leaving the caller to serve filler.
+    async fn reload_queue_from_start(
+        &self,
+        pool: &sqlx::Pool<sqlx::Sqlite>,
+        queue: &mut Vec<QueueEntry>,
+    ) -> bool {
+        let rows = handles::select_rundown_items(pool, self.channel_id, None).await;
+        let Ok(rows) = rows else {
+            return false;
+        };
+
+        if rows.is_empty() {
+            return false;
+        }
+
+        *queue = Vec::with_capacity(rows.len());
+
+        for (index, item) in rows.into_iter().enumerate() {
+            queue.push(self.queue_entry(item, index).await);
+        }
+
+        true
+    }
+
     /// Read the queue and hand out the next clip. Returns `Stale` when the
     /// persisted cursor changed between reading and writing it back.
     async fn serve_queue(&mut self, ignore_stale: bool) -> ServeOutcome {
@@ -243,8 +269,19 @@ impl RundownSource {
         let mut cursor = state.head_start_epoch;
 
         // The queue is drained: resume with freshly appended items at the
-        // current time, or keep serving filler until then.
+        // current time, loop back to the first item when configured, or keep
+        // serving filler until then.
         if state.drained {
+            if queue.is_empty()
+                && self.config.playlist.infinit
+                && self.reload_queue_from_start(&pool, &mut queue).await
+            {
+                info!(
+                    channel = self.channel_id;
+                    "Rundown queue loops back to the start"
+                );
+            }
+
             if queue.is_empty() {
                 self.serve_filler().await;
                 self.served_head_id = None;
@@ -293,22 +330,35 @@ impl RundownSource {
         cursor = advanced;
 
         if queue.is_empty() {
-            // The queue is drained: park the cursor behind the last window so
-            // a restart does not replay it, and keep serving filler until new
-            // items are appended.
-            if state.head_item_id.is_some()
-                && !self
-                    .persist_head(&pool, state.head_item_id, cursor, true, &state)
-                    .await
-                && !ignore_stale
+            if self.config.playlist.infinit && self.reload_queue_from_start(&pool, &mut queue).await
             {
-                return ServeOutcome::Stale;
+                // Loop mode: continue with the first item in this same
+                // boundary, so the restart is seamless and no filler cycle
+                // is served in between.
+                info!(
+                    channel = self.channel_id;
+                    "Rundown queue loops back to the start"
+                );
+
+                cursor = now;
+            } else {
+                // The queue is drained: park the cursor behind the last window
+                // so a restart does not replay it, and keep serving filler
+                // until new items are appended.
+                if state.head_item_id.is_some()
+                    && !self
+                        .persist_head(&pool, state.head_item_id, cursor, true, &state)
+                        .await
+                    && !ignore_stale
+                {
+                    return ServeOutcome::Stale;
+                }
+
+                self.serve_filler().await;
+                self.served_head_id = None;
+
+                return ServeOutcome::Node(Box::new(self.current_node.clone()));
             }
-
-            self.serve_filler().await;
-            self.served_head_id = None;
-
-            return ServeOutcome::Node(Box::new(self.current_node.clone()));
         }
 
         let elapsed = (now - cursor).max(0.0);

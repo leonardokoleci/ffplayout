@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::file::norm_abs_path;
 
-use super::super::{GraphicAction, GraphicEvent, microseconds};
+use super::super::{GraphicAction, GraphicEvent, animation_track, microseconds};
 
 /// Validate saved definitions without opening media or starting decoder workers.
 pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
@@ -18,6 +18,7 @@ pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
     let GraphicAction::Take {
         layer,
         source,
+        text,
         size,
         crop,
         opacity,
@@ -25,8 +26,7 @@ pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
         hold,
         duration,
         fade_out,
-        pause,
-        repeat,
+        animation,
         ..
     } = parsed.action
     else {
@@ -34,7 +34,43 @@ pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
     };
     ensure!(layer <= 9_007_199_254_740_991, "Invalid layer ID");
     let lowered = source.to_ascii_lowercase();
-    if source.contains("://") {
+    if lowered.starts_with("text://") {
+        ensure!(
+            text.is_some(),
+            "A text graphic source requires text settings"
+        );
+        let text = text.unwrap();
+        // Empty text is allowed: rule takes and use-filename layers fill the
+        // content at runtime; preparation rejects a still-empty rasterization.
+        ensure!(
+            text.font_size > 0.0 && text.font_size.is_finite(),
+            "Invalid text font size"
+        );
+        ensure!(
+            text.line_spacing.is_finite() && text.line_spacing >= 0.0,
+            "Invalid text line spacing"
+        );
+        ensure!(
+            text.text_opacity.is_finite() && (0.0..=1.0).contains(&text.text_opacity),
+            "Invalid text opacity"
+        );
+        if let Some(background) = &text.background {
+            ensure!(
+                background.opacity.is_finite() && (0.0..=1.0).contains(&background.opacity),
+                "Invalid text background opacity"
+            );
+        }
+        if let Some(scroll) = &text.scroll {
+            ensure!(
+                matches!(
+                    scroll.direction.as_str(),
+                    "none" | "left_to_right" | "right_to_left" | "up" | "down"
+                ),
+                "Invalid text scroll direction"
+            );
+            ensure!(scroll.speed > 0, "Invalid text scroll speed");
+        }
+    } else if source.contains("://") {
         // A remote source is always rendered as a live HTML page.
         ensure!(
             lowered.starts_with("http://") || lowered.starts_with("https://"),
@@ -79,13 +115,14 @@ pub(super) fn validate(settings: &Value, root: &Path) -> Result<()> {
             .transpose()?
             .map(|value| value as u64),
         fade_out_us: microseconds(fade_out)? as u64,
-        pause_us: microseconds(pause)? as u64,
-        repeat: repeat.playback(),
     };
 
     if let Some(duration) = duration {
         transition = transition.within(microseconds(duration)? as u64);
     }
 
-    transition.validate()
+    transition.validate()?;
+    animation_track(animation.map(|value| *value))?;
+
+    Ok(())
 }

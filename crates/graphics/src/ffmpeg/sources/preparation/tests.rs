@@ -8,7 +8,7 @@ use ffmpeg_next::{
 
 use crate::surface::Alpha;
 
-use super::SourcePreparation;
+use super::{ScaleFilter, SourcePreparation};
 
 fn source(width: u32, height: u32, associated: bool) -> frame::Video {
     let mut frame = frame::Video::new(Pixel::RGBA64LE, width, height);
@@ -613,7 +613,7 @@ fn standard_scaling_matches_legacy_but_never_skips_premultiplied_normalization()
         .unwrap();
     let legacy = SourcePreparation::default()
         .direct
-        .run(&input, Pixel::YUVA420P, size, None)
+        .run(&input, Pixel::YUVA420P, size, None, ScaleFilter::default())
         .unwrap();
 
     for plane in 0..4 {

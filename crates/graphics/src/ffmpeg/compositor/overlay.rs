@@ -157,11 +157,38 @@ pub fn blend_overlay(target: &mut frame::Video, overlay: OverlayRef<'_>, opacity
     blend_overlay_with_execution(target, overlay, opacity_factor, BlendExecution::Adaptive);
 }
 
+/// Blend while restricting painting to a destination-space window. Pixels
+/// outside the window are left untouched.
+pub fn blend_overlay_window(
+    target: &mut frame::Video,
+    overlay: OverlayRef<'_>,
+    opacity_factor: f64,
+    window: OverlayBounds,
+) {
+    blend_with_window(
+        target,
+        overlay,
+        opacity_factor,
+        BlendExecution::Adaptive,
+        Some(window),
+    );
+}
+
 pub fn blend_overlay_with_execution(
     target: &mut frame::Video,
     overlay: OverlayRef<'_>,
     opacity_factor: f64,
     execution: BlendExecution<'_>,
+) {
+    blend_with_window(target, overlay, opacity_factor, execution, None);
+}
+
+fn blend_with_window(
+    target: &mut frame::Video,
+    overlay: OverlayRef<'_>,
+    opacity_factor: f64,
+    execution: BlendExecution<'_>,
+    window: Option<OverlayBounds>,
 ) {
     if opacity_factor <= 0.0 {
         return;
@@ -172,8 +199,15 @@ pub fn blend_overlay_with_execution(
     if opacity == 0 {
         return;
     }
-    let Some(clip) = ClipRect::new(target, overlay).and_then(|clip| clip.intersect(overlay.bounds))
-    else {
+    let clip = match ClipRect::new(target, overlay).and_then(|clip| clip.intersect(overlay.bounds))
+    {
+        Some(clip) => match window {
+            Some(window) => clip.intersect_destination(window),
+            None => Some(clip),
+        },
+        None => None,
+    };
+    let Some(clip) = clip else {
         return;
     };
     // Busy channels fall back to serial work instead of queuing behind another
@@ -274,6 +308,26 @@ impl ClipRect {
         self.dst_y += top - self.src_y;
         self.src_x = left;
         self.src_y = top;
+        self.width = right - left;
+        self.height = bottom - top;
+
+        Some(self)
+    }
+
+    /// Restrict the region in destination space; source offsets follow so the
+    /// blended pixels stay aligned.
+    fn intersect_destination(mut self, window: OverlayBounds) -> Option<Self> {
+        let left = self.dst_x.max(window.x);
+        let top = self.dst_y.max(window.y);
+        let right = (self.dst_x + self.width).min(window.x + window.width);
+        let bottom = (self.dst_y + self.height).min(window.y + window.height);
+        if left >= right || top >= bottom {
+            return None;
+        }
+        self.src_x += left - self.dst_x;
+        self.src_y += top - self.dst_y;
+        self.dst_x = left;
+        self.dst_y = top;
         self.width = right - left;
         self.height = bottom - top;
 

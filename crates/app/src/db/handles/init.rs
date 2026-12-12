@@ -12,6 +12,7 @@ pub async fn db_migrate(pool: &SqlitePool) -> Result<bool, ProcessError> {
     )
     .fetch_one(pool)
     .await?;
+
     let migrator = sqlx::migrate!("../../migrations");
     super::migration_backup::before_migrations(pool, &migrator).await?;
     migrator.run(pool).await?;

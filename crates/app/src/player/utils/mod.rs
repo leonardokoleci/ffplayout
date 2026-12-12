@@ -205,12 +205,36 @@ pub async fn get_data_map(manager: &ChannelManager) -> Map<String, Value> {
         channel.time_shift
     };
     let begin = media.begin.unwrap_or(0.0) - effective_shift;
-    let mut played_time = current_time - begin;
-
-    // A clip that crosses midnight produces a negative elapsed time in
-    // seconds-of-day arithmetic; wrap it into the actual elapsed amount.
-    if played_time < -86400.0 / 2.0 {
-        played_time += 86400.0;
+    let engine_elapsed = playback_control.clip_position_seconds();
+    let wall_elapsed = {
+        let mut value = current_time - begin;
+        // A clip that crosses midnight produces a negative elapsed time in
+        // seconds-of-day arithmetic; wrap it into the actual elapsed amount.
+        if value < -86400.0 / 2.0 {
+            value += 86400.0;
+        }
+        value
+    };
+    let played_time = engine_elapsed.unwrap_or(wall_elapsed);
+    {
+        use std::sync::{Mutex, OnceLock};
+        static LAST: OnceLock<Mutex<String>> = OnceLock::new();
+        let key = format!(
+            "{}|{}|{:.2}|{:.2}|{}",
+            media.index.unwrap_or_default(),
+            media.source,
+            engine_elapsed.unwrap_or(-1.0),
+            wall_elapsed,
+            ingest_is_alive
+        );
+        let mut last = LAST
+            .get_or_init(|| Mutex::new(String::new()))
+            .lock()
+            .unwrap();
+        if *last != key {
+            *last = key;
+            log::debug!(channel = manager.id; "timing status: idx={} src='{}' engine={:?} wall={:.3} selected={:.3} seek={:.3} out={:.3} dur={:.3} begin={:?} shift={:.3} ingest={}", media.index.unwrap_or_default(), media.source, engine_elapsed, wall_elapsed, played_time, media.seek, media.out, media.duration, media.begin, effective_shift, ingest_is_alive);
+        }
     }
 
     data_map.insert("index".to_string(), json!(media.index));

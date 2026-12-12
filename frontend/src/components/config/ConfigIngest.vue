@@ -131,7 +131,6 @@ function removeListenerDemuxerOption(index: number, name: string) {
 async function onSubmitPlayout() {
     try {
         await configStore.setPlayoutConfig(configStore.playout, 'ingest')
-        configStore.onetimeInfo = true
 
         indexStore.msgAlert('success', t('config.updatePlayoutSuccess'), 2)
 

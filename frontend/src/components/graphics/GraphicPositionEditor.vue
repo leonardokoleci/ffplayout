@@ -1,15 +1,26 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useElementSize } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import {
     graphicDragPosition,
     graphicFitSize,
-    graphicResizeFromCorner,
+    graphicLayoutSnapshot,
+    graphicResizeFromHandle,
+    graphicRestorePatch,
     graphicSnapPosition,
+    graphicSnapResize,
     graphicSelectionRect,
+    type GraphicAlignmentGuide,
+    type GraphicLayoutSnapshot,
 } from '@/composables/graphicsLayout'
 import { createFilePreviewUrl } from '@/composables/fileAccess'
+import {
+    graphicSourceIsHtml,
+    graphicSourceIsText,
+    graphicSourceIsVideo,
+    type GraphicTextSettings,
+} from '@/composables/playlistGraphics'
 
 const props = defineProps<{
     channel: number
@@ -20,16 +31,25 @@ const props = defineProps<{
     crop?: [number, number, number, number]
     sourceSize?: [number, number]
     opacity?: number
+    text?: GraphicTextSettings
 }>()
 const emit = defineEmits<{
-    layout: [value: { position?: [number, number]; size?: [number, number] }]
+    layout: [
+        value: {
+            position?: [number, number]
+            size?: [number, number]
+            crop?: [number, number, number, number] | null
+        },
+    ]
 }>()
 const { t } = useI18n()
 const surface = ref<HTMLElement>()
 const { width: previewWidth, height: previewHeight } = useElementSize(surface)
 const url = ref('')
 const failed = ref(false)
-const guides = ref<[boolean, boolean]>([false, false])
+const guides = ref<GraphicAlignmentGuide[]>([])
+const verticalGuides = computed(() => guides.value.filter((guide) => guide.axis === 0))
+const horizontalGuides = computed(() => guides.value.filter((guide) => guide.axis === 1))
 const dragging = ref<{
     pointer: number
     x: number
@@ -38,9 +58,12 @@ const dragging = ref<{
     size: [number, number]
     aspect: [number, number]
     mode: 'move' | 'resize' | 'resize-start'
+    recorded: boolean
 }>()
-const isVideo = computed(() => !/\.(png|gif|jpe?g|webp|bmp|tiff?|avif|ico)$/i.test(props.source))
-const isHtml = computed(() => /^https?:\/\//i.test(props.source.trim()) || /\.html?$/i.test(props.source.trim()))
+const history = ref<GraphicLayoutSnapshot[]>([])
+const isVideo = computed(() => graphicSourceIsVideo(props.source))
+const isHtml = computed(() => graphicSourceIsHtml(props.source))
+const isText = computed(() => graphicSourceIsText(props.source))
 const dimensions = computed(() => {
     if (isHtml.value) {
         // The placed region is the cropped viewport area; `size` is the page viewport.
@@ -108,6 +131,34 @@ const selection = computed(
 )
 /** Uniform program-canvas scale; the live HTML iframe renders at its viewport size, scaled down. */
 const previewScale = computed(() => previewWidth.value / props.canvas[0])
+const textWeight = computed(() => {
+    const weight = props.text?.font_weight
+    return weight === 'bold' ? 700 : weight === 'semibold' ? 600 : 400
+})
+const textStyle = computed(() => {
+    const settings = props.text
+    if (!settings) return undefined
+    const scale = previewScale.value
+    const lineHeight = settings.font_size + Math.max(0, settings.line_spacing)
+    const background = settings.background
+
+    return {
+        fontFamily: settings.font_family ? `"${settings.font_family}", sans-serif` : 'sans-serif',
+        fontWeight: textWeight.value,
+        fontSize: `${settings.font_size * scale}px`,
+        lineHeight: `${lineHeight * scale}px`,
+        color: settings.text_color,
+        padding: background ? `${background.padding * scale}px` : undefined,
+        backgroundColor: background ? background.color : undefined,
+        whiteSpace: 'pre' as const,
+        display: 'inline-block' as const,
+    }
+})
+const textOpacity = computed(() => {
+    const settings = props.text
+    if (!settings) return 1
+    return settings.text_opacity * (settings.background?.opacity ?? 1)
+})
 const selectionStyle = computed(() =>
     selection.value?.compact
         ? {
@@ -142,7 +193,8 @@ watch(
         })
         url.value = ''
         failed.value = false
-        if (!props.source) return
+        history.value = []
+        if (!props.source || isText.value) return
         try {
             const preview =
                 isHtml.value && /^https?:\/\//i.test(props.source.trim())
@@ -159,6 +211,36 @@ function positiveSize(value?: [number, number]): value is [number, number] {
     return !!value && value.every((dimension) => Number.isFinite(dimension) && dimension > 0)
 }
 
+const canUndo = computed(() => history.value.length > 0)
+
+function record() {
+    history.value = [...history.value, graphicLayoutSnapshot(props.position, dimensions.value, props.crop)].slice(-50)
+}
+
+function undo() {
+    const snapshot = history.value.at(-1)
+    if (!snapshot) return
+    history.value = history.value.slice(0, -1)
+    guides.value = []
+    emit('layout', graphicRestorePatch(snapshot, props.crop))
+}
+
+function onUndoKey(event: KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z' || event.altKey) return
+    const target = event.target
+    if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+    )
+        return
+    if (!canUndo.value) return
+    event.preventDefault()
+    undo()
+}
+
+onMounted(() => window.addEventListener('keydown', onUndoKey))
+onBeforeUnmount(() => window.removeEventListener('keydown', onUndoKey))
+
 function down(event: PointerEvent, mode: 'move' | 'resize' | 'resize-start' = 'move') {
     if (event.button !== 0 || !canResize.value) return
     dragging.value = {
@@ -169,6 +251,7 @@ function down(event: PointerEvent, mode: 'move' | 'resize' | 'resize-start' = 'm
         size: [...dimensions.value!],
         aspect: [...aspect.value!],
         mode,
+        recorded: false,
     }
     surface.value?.setPointerCapture(event.pointerId)
     event.preventDefault()
@@ -180,6 +263,10 @@ function move(event: PointerEvent) {
     if (!drag || drag.pointer !== event.pointerId || !bounds?.width || !bounds.height) return
     const delta: [number, number] = [event.clientX - drag.x, event.clientY - drag.y]
     const preview: [number, number] = [bounds.width, bounds.height]
+    if (!drag.recorded) {
+        record()
+        drag.recorded = true
+    }
     if (drag.mode !== 'move') {
         resize(drag.origin, drag.size, delta, preview, drag.aspect, drag.mode === 'resize-start', event.shiftKey)
     } else {
@@ -203,13 +290,24 @@ function resize(
     fromStart: boolean,
     lock = false,
 ) {
-    const result = graphicResizeFromCorner(position, size, delta, props.canvas, preview, source, fromStart, lock)
-    emit('layout', result)
+    const result = graphicResizeFromHandle(
+        position,
+        size,
+        delta,
+        props.canvas,
+        preview,
+        source,
+        fromStart ? 'tl' : 'br',
+        lock,
+    )
+    const snapped = graphicSnapResize(result, fromStart ? 'tl' : 'br', props.canvas, preview)
+    guides.value = snapped.guides
+    emit('layout', { position: snapped.position, size: snapped.size })
 }
 
 function endDrag() {
     dragging.value = undefined
-    guides.value = [false, false]
+    guides.value = []
 }
 
 function key(event: KeyboardEvent, mode: 'move' | 'resize' | 'resize-start' = 'move') {
@@ -224,6 +322,7 @@ function key(event: KeyboardEvent, mode: 'move' | 'resize' | 'resize-start' = 'm
     event.preventDefault()
     const step = event.shiftKey ? 10 : 2
     if (mode !== 'move' && canResize.value) {
+        record()
         if (event.shiftKey) {
             const width = (direction[0] || direction[1]) * step
             resize(
@@ -246,12 +345,14 @@ function key(event: KeyboardEvent, mode: 'move' | 'resize' | 'resize-start' = 'm
             )
         }
     } else if (mode === 'move') {
+        record()
         emit('layout', { position: [props.position[0] + direction[0] * step, props.position[1] + direction[1] * step] })
     }
 }
 
 function fit() {
     if (!canFit.value) return
+    record()
     const size = graphicFitSize(aspect.value!, props.canvas)
     const position = [0, 1].map((axis) => {
         const current = Number.isFinite(props.position[axis]) ? props.position[axis] : 0
@@ -265,9 +366,21 @@ function fit() {
     <div class="sm:col-span-2 min-w-0">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
             <p class="text-sm font-semibold">{{ t('graphicsCanvas.title') }} · {{ canvas[0] }} × {{ canvas[1] }}</p>
-            <button type="button" class="btn btn-xs" :disabled="!canFit" @click="fit">
-                {{ t('graphicsCanvas.fit') }}
-            </button>
+            <div class="flex items-center gap-1">
+                <button
+                    type="button"
+                    class="btn btn-xs btn-square"
+                    :disabled="!canUndo"
+                    :title="t('graphicsCanvas.undo')"
+                    :aria-label="t('graphicsCanvas.undo')"
+                    @click="undo"
+                >
+                    <i class="bi-arrow-counterclockwise" aria-hidden="true" />
+                </button>
+                <button type="button" class="btn btn-xs" :disabled="!canFit" @click="fit">
+                    {{ t('graphicsCanvas.fit') }}
+                </button>
+            </div>
         </div>
         <div
             ref="surface"
@@ -284,6 +397,12 @@ function fit() {
             @lostpointercapture="endDrag"
         >
             <div v-if="source && dimensions" class="absolute pointer-events-none overflow-hidden" :style="style">
+                <span
+                    v-if="isText && textStyle"
+                    class="absolute top-0 left-0"
+                    :style="[textStyle, { opacity: (opacity ?? 1) * textOpacity }]"
+                    >{{ props.text?.text }}</span
+                >
                 <iframe
                     v-if="isHtml && url && !failed && previewScale > 0"
                     :src="url"
@@ -328,13 +447,17 @@ function fit() {
                 @keydown="key"
             />
             <div
-                v-if="guides[0]"
-                class="absolute inset-y-0 left-1/2 border-l border-info pointer-events-none z-20"
+                v-for="guide in verticalGuides"
+                :key="guide.position"
+                class="absolute inset-y-0 border-l border-info pointer-events-none z-20"
+                :style="{ left: `${(guide.position / canvas[0]) * 100}%` }"
                 aria-hidden="true"
             />
             <div
-                v-if="guides[1]"
-                class="absolute inset-x-0 top-1/2 border-t border-info pointer-events-none z-20"
+                v-for="guide in horizontalGuides"
+                :key="guide.position"
+                class="absolute inset-x-0 border-t border-info pointer-events-none z-20"
+                :style="{ top: `${(guide.position / canvas[1]) * 100}%` }"
                 aria-hidden="true"
             />
             <template v-if="source && canResize">

@@ -3,14 +3,27 @@ import { computed, ref, watch } from 'vue'
 import { useElementSize } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { createFilePreviewUrl } from '@/composables/fileAccess'
+import {
+    clampGraphicCrop,
+    graphicCropFromHandle,
+    graphicSourceIsVideo,
+    grownHtmlViewport,
+    type GraphicCropHandle,
+} from '@/composables/playlistGraphics'
 
 /** Source preview with a draggable/resizable crop rectangle; values stay in sync with the numeric fields. */
+type Pair = [number, number]
+type ResizeHandle = Exclude<GraphicCropHandle, 'move'>
+
 const crop = defineModel<[number, number, number, number]>()
+const emit = defineEmits<{ growViewport: [size: Pair] }>()
 const props = defineProps<{
     channel: number
     source: string
     sourceSize: [number, number]
     isHtml?: boolean
+    aspect?: [number, number]
+    disabled?: boolean
 }>()
 const { t } = useI18n()
 const surface = ref<HTMLElement>()
@@ -22,12 +35,12 @@ const dragging = ref<{
     x: number
     y: number
     origin: [number, number, number, number]
-    mode: 'move' | 'resize'
+    mode: GraphicCropHandle
 }>()
 const previewScale = computed(() =>
     props.isHtml && previewWidth.value > 0 ? previewWidth.value / props.sourceSize[0] : 0,
 )
-const isVideo = computed(() => !/\.(png|gif|jpe?g|webp|bmp|tiff?|avif|ico)$/i.test(props.source))
+const isVideo = computed(() => graphicSourceIsVideo(props.source))
 
 watch(
     () => `${props.channel}\u0000${props.source}`,
@@ -56,28 +69,38 @@ const rectStyle = computed(() => ({
     width: `${(crop.value![2] / props.sourceSize[0]) * 100}%`,
     height: `${(crop.value![3] / props.sourceSize[1]) * 100}%`,
 }))
-const handleStyle = computed(() => ({
-    left: `${((crop.value![0] + crop.value![2]) / props.sourceSize[0]) * 100}%`,
-    top: `${((crop.value![1] + crop.value![3]) / props.sourceSize[1]) * 100}%`,
-}))
+const handleStyles = computed<Record<ResizeHandle, { left: string; top: string }>>(() => {
+    const [x, y, width, height] = crop.value!
+    const percentX = (value: number) => `${(value / props.sourceSize[0]) * 100}%`
+    const percentY = (value: number) => `${(value / props.sourceSize[1]) * 100}%`
+    return {
+        'resize-tl': { left: percentX(x), top: percentY(y) },
+        'resize-t': { left: percentX(x + width / 2), top: percentY(y) },
+        'resize-tr': { left: percentX(x + width), top: percentY(y) },
+        'resize-r': { left: percentX(x + width), top: percentY(y + height / 2) },
+        'resize-br': { left: percentX(x + width), top: percentY(y + height) },
+        'resize-b': { left: percentX(x + width / 2), top: percentY(y + height) },
+        'resize-bl': { left: percentX(x), top: percentY(y + height) },
+        'resize-l': { left: percentX(x), top: percentY(y + height / 2) },
+    }
+})
 const boxStyle = computed(() => ({
     aspectRatio: `${props.sourceSize[0]} / ${props.sourceSize[1]}`,
     maxWidth: `${Math.min(448, Math.max(128, 288 * (props.sourceSize[0] / props.sourceSize[1])))}px`,
 }))
+const handles: { mode: ResizeHandle; cursor: string; size: string }[] = [
+    { mode: 'resize-tl', cursor: 'cursor-nwse-resize', size: 'w-3 h-3' },
+    { mode: 'resize-t', cursor: 'cursor-ns-resize', size: 'w-3 h-2' },
+    { mode: 'resize-tr', cursor: 'cursor-nesw-resize', size: 'w-3 h-3' },
+    { mode: 'resize-r', cursor: 'cursor-ew-resize', size: 'w-2 h-3' },
+    { mode: 'resize-br', cursor: 'cursor-nwse-resize', size: 'w-3 h-3' },
+    { mode: 'resize-b', cursor: 'cursor-ns-resize', size: 'w-3 h-2' },
+    { mode: 'resize-bl', cursor: 'cursor-nesw-resize', size: 'w-3 h-3' },
+    { mode: 'resize-l', cursor: 'cursor-ew-resize', size: 'w-2 h-3' },
+]
 
-/** Round to whole pixels, keep the region even-sized and inside the source. */
-function clampCrop(value: [number, number, number, number]): [number, number, number, number] {
-    const [sourceWidth, sourceHeight] = props.sourceSize
-    const width = Math.min(Math.max(2, Math.floor(sourceWidth / 2) * 2), Math.max(2, Math.round(value[2] / 2) * 2))
-    const height = Math.min(Math.max(2, Math.floor(sourceHeight / 2) * 2), Math.max(2, Math.round(value[3] / 2) * 2))
-    const x = Math.max(0, Math.min(Math.round(value[0]), sourceWidth - width))
-    const y = Math.max(0, Math.min(Math.round(value[1]), sourceHeight - height))
-
-    return [x, y, width, height]
-}
-
-function down(event: PointerEvent, mode: 'move' | 'resize') {
-    if (event.button !== 0 || !crop.value) return
+function down(event: PointerEvent, mode: GraphicCropHandle) {
+    if (props.disabled || event.button !== 0 || !crop.value) return
     dragging.value = {
         pointer: event.pointerId,
         x: event.clientX,
@@ -93,17 +116,16 @@ function move(event: PointerEvent) {
     const drag = dragging.value
     const bounds = surface.value?.getBoundingClientRect()
     if (!drag || drag.pointer !== event.pointerId || !bounds?.width || !bounds.height) return
-    const scaleX = props.sourceSize[0] / bounds.width
-    const scaleY = props.sourceSize[1] / bounds.height
-    const next = [...drag.origin] as [number, number, number, number]
-    if (drag.mode === 'move') {
-        next[0] = drag.origin[0] + (event.clientX - drag.x) * scaleX
-        next[1] = drag.origin[1] + (event.clientY - drag.y) * scaleY
-    } else {
-        next[2] = drag.origin[2] + (event.clientX - drag.x) * scaleX
-        next[3] = drag.origin[3] + (event.clientY - drag.y) * scaleY
+    const scale: Pair = [props.sourceSize[0] / bounds.width, props.sourceSize[1] / bounds.height]
+    const delta: Pair = [event.clientX - drag.x, event.clientY - drag.y]
+    if (!props.isHtml) {
+        crop.value = graphicCropFromHandle(drag.origin, delta, scale, props.sourceSize, drag.mode, props.aspect)
+        return
     }
-    crop.value = clampCrop(next)
+    const desired = graphicCropFromHandle(drag.origin, delta, scale, [8192, 8192], drag.mode)
+    const grown = grownHtmlViewport(desired, props.sourceSize)
+    if (grown[0] !== props.sourceSize[0] || grown[1] !== props.sourceSize[1]) emit('growViewport', grown)
+    crop.value = clampGraphicCrop(desired, grown)
 }
 
 function endDrag() {
@@ -158,22 +180,28 @@ function endDrag() {
                 {{ t('graphicsCanvas.placeholder') }}
             </span>
             <button
+                v-if="crop"
                 type="button"
                 class="absolute border border-info cursor-move p-0 bg-transparent"
                 :style="rectStyle"
                 :aria-label="t('graphicsCanvas.move')"
+                :disabled="disabled"
                 @pointerdown="down($event, 'move')"
             />
-            <button
-                type="button"
-                class="absolute z-10 w-4 h-4 border border-info bg-base-100 cursor-nwse-resize flex items-center justify-center -translate-x-full -translate-y-full"
-                :style="handleStyle"
-                :aria-label="t('graphicsEditor.crop')"
-                :title="t('graphicsEditor.crop')"
-                @pointerdown.stop="down($event, 'resize')"
-            >
-                <i class="bi-arrows-angle-expand text-xs" aria-hidden="true" />
-            </button>
+            <template v-if="crop">
+                <button
+                    v-for="handle in handles"
+                    :key="handle.mode"
+                    type="button"
+                    class="absolute z-10 border border-info bg-base-100 -translate-x-1/2 -translate-y-1/2"
+                    :class="[handle.cursor, handle.size]"
+                    :style="handleStyles[handle.mode]"
+                    :aria-label="t('graphicsEditor.crop')"
+                    :title="t('graphicsEditor.crop')"
+                    :disabled="disabled"
+                    @pointerdown.stop="down($event, handle.mode)"
+                />
+            </template>
         </div>
         <p class="text-xs text-base-content/70 mt-1">{{ t('graphicsEditor.cropHelp') }}</p>
     </div>

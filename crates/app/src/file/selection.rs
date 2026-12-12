@@ -115,6 +115,65 @@ impl LocalStorage {
         .map_err(|error| ServiceError::BadRequest(format!("Media inspection failed: {error}")))?
     }
 
+    /// Probe the durations of many sources in one request, returned in the
+    /// order of the input. ffprobe is synchronous, so the probes run on the
+    /// blocking thread pool in small batches like the folder listing does.
+    /// Sources that cannot be probed report 0.0, mirroring a failed single
+    /// probe; dropped files get re-probed on demand.
+    pub async fn selection_media_info_batch(
+        &self,
+        sources: &[String],
+    ) -> Result<Vec<f64>, ServiceError> {
+        let root = self.root.read().await.clone();
+        let mut paths: Vec<Option<PathBuf>> = Vec::with_capacity(sources.len());
+
+        for source in sources {
+            let path = selection_path(&root, source)?;
+
+            let is_file = tokio::fs::metadata(&path)
+                .await
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false);
+
+            paths.push(is_file.then_some(path));
+        }
+
+        let mut durations = vec![0.0; paths.len()];
+
+        for chunk_start in (0..paths.len()).step_by(16) {
+            let chunk_end = (chunk_start + 16).min(paths.len());
+            let chunk = &paths[chunk_start..chunk_end];
+            let mut tasks = Vec::with_capacity(chunk.len());
+
+            for (offset, path) in chunk.iter().enumerate() {
+                let Some(path) = path else {
+                    continue;
+                };
+
+                let path = path.clone();
+
+                tasks.push((
+                    offset,
+                    tokio::task::spawn_blocking(move || {
+                        ff_engine::probe_media(&path.to_string_lossy())
+                            .ok()
+                            .and_then(|probe| probe.format.duration)
+                            .filter(|duration| duration.is_finite() && *duration > 0.0)
+                            .unwrap_or(0.0)
+                    }),
+                ));
+            }
+
+            for (offset, task) in tasks {
+                let duration = task.await.unwrap_or(0.0);
+
+                durations[chunk_start + offset] = duration;
+            }
+        }
+
+        Ok(durations)
+    }
+
     /// List selectable paths without media probing or the media-extension filter.
     pub async fn browse_selection(&self, request: &BrowseRequest) -> Result<Listing, ServiceError> {
         let root = self.root.read().await.clone();
@@ -233,6 +292,37 @@ impl LocalStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch_media_info_reports_unprovable_sources_as_zero() {
+        let root = std::env::temp_dir().join(format!("selection-batch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("nested")).await.unwrap();
+        fs::write(root.join("nested/notes.txt"), b"not media")
+            .await
+            .unwrap();
+        let storage = LocalStorage::new(root.clone(), Vec::new()).await.unwrap();
+
+        // Missing paths and non-media files keep the result aligned with the
+        // input by reporting 0.0.
+        let durations = storage
+            .selection_media_info_batch(&[
+                root.join("nested/missing.mp4")
+                    .to_string_lossy()
+                    .into_owned(),
+                root.join("nested/notes.txt").to_string_lossy().into_owned(),
+            ])
+            .await
+            .unwrap();
+
+        assert_eq!(durations, vec![0.0, 0.0]);
+
+        // An empty request stays valid.
+        let durations = storage.selection_media_info_batch(&[]).await.unwrap();
+
+        assert!(durations.is_empty());
+
+        fs::remove_dir_all(root).await.unwrap();
+    }
 
     #[tokio::test]
     async fn selection_lists_nonmedia_files_and_restores_file_and_missing_paths() {

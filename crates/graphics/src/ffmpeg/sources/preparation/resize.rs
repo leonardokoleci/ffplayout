@@ -10,6 +10,8 @@ use fast_image_resize::{
 use ffmpeg_next::{frame, util::format::pixel::Pixel};
 use rayon::{ThreadPool, prelude::*};
 
+use super::ScaleFilter;
+
 #[derive(Default)]
 pub(super) struct RgbaResizer {
     resizer: Resizer,
@@ -59,6 +61,7 @@ impl RgbaResizer {
         source: &frame::Video,
         size: (u32, u32),
         pool: Option<&ThreadPool>,
+        filter: ScaleFilter,
     ) -> Result<frame::Video> {
         let image = TypedImageRef::<U16x4>::from_buffer(
             source.stride(0) as u32 / 8,
@@ -74,10 +77,16 @@ impl RgbaResizer {
         )?;
         let mut destination = TypedCroppedImageMut::from_ref(&mut image, 0, 0, size.0, size.1)?;
         // Input is already associated. A second alpha multiply would darken edges.
-        // Convolution expands bilinear support when downscaling (antialiasing).
-        let options = ResizeOptions::new()
-            .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-            .use_alpha(false);
+        // Convolution expands kernel support when downscaling (antialiasing).
+        let algorithm = match filter {
+            ScaleFilter::Nearest => ResizeAlg::Nearest,
+            ScaleFilter::Fast | ScaleFilter::Bilinear => {
+                ResizeAlg::Convolution(FilterType::Bilinear)
+            }
+            ScaleFilter::Bicubic => ResizeAlg::Convolution(FilterType::CatmullRom),
+            ScaleFilter::Lanczos => ResizeAlg::Convolution(FilterType::Lanczos3),
+        };
+        let options = ResizeOptions::new().resize_alg(algorithm).use_alpha(false);
 
         if let Some(pool) = pool {
             let count = pool.current_num_threads().min(4).min(size.1 as usize);

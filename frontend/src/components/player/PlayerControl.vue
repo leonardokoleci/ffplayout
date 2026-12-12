@@ -9,13 +9,14 @@ import { computed, ref, onMounted, onBeforeUnmount, watch, useTemplateRef } from
 import { useI18n } from 'vue-i18n'
 import { throttle } from 'es-toolkit/function'
 import { storeToRefs } from 'pinia'
-import { useEventSource, useElementSize } from '@vueuse/core'
+import { useEventSource, useElementSize, useIntervalFn, useNow } from '@vueuse/core'
 
 import { authFetch } from '@/composables/authFetch'
 import { previewLog } from '@/composables/previewDebug'
 import { stringFormatter } from '@/composables/helper'
 import { useLivePlaylistSchedule } from '@/composables/useLivePlaylistSchedule'
 import { playoutDisplay } from '@/composables/livePlaylistSchedule'
+import { playoutStatusAt, type TimedPlayoutStatus } from '@/composables/previewStatus'
 import { useAuth } from '@/stores/auth'
 import { useIndex } from '@/stores/index'
 import { useConfig } from '@/stores/config'
@@ -66,6 +67,14 @@ const moqAudioLevel = ref<AudioLevel | null>(null)
 const volumeLevel = ref(configStore.playout.audio?.volume ?? 1)
 const liveRequestPending = ref(false)
 const ingestStatusReceived = ref(false)
+const statusHistory = ref<TimedPlayoutStatus[]>([])
+const previewLatency = ref(0)
+const displayNow = useNow({ scheduler: (update) => useIntervalFn(update, 250) })
+
+function setPreviewLatency(milliseconds: number | null) {
+    previewLatency.value =
+        milliseconds !== null && Number.isFinite(milliseconds) && milliseconds > 0 ? Math.min(milliseconds, 15_000) : 0
+}
 const liveInputs = computed(() => {
     const inputs: LiveInputStatus[] = ingestStatusReceived.value
         ? playlistStore.ingestInputs
@@ -296,6 +305,8 @@ watch([status, error], async () => {
     }
 })
 
+const lastStatusLogKey = ref('')
+
 watch([data], () => {
     if (data.value && data.value !== 'connected') {
         try {
@@ -306,6 +317,32 @@ watch([data], () => {
                 playlistStore.ingestInputs = playout_status.ingest_inputs ?? []
                 updateControlsForStatus(false)
             } else {
+                const key = [
+                    playout_status.index,
+                    playout_status.media?.source,
+                    playout_status.media?.in,
+                    playout_status.media?.out,
+                    playout_status.elapsed,
+                    playout_status.ingest,
+                ].join('|')
+                if (key !== lastStatusLogKey.value) {
+                    lastStatusLogKey.value = key
+                    previewLog('status-sample', {
+                        index: playout_status.index,
+                        source: playout_status.media?.source,
+                        in: playout_status.media?.in,
+                        out: playout_status.media?.out,
+                        elapsed: playout_status.elapsed,
+                        shift: playout_status.shift,
+                        ingest: playout_status.ingest,
+                        mode: playout_status.mode,
+                        receivedAt: Date.now(),
+                    })
+                }
+                statusHistory.value.push({ receivedAt: Date.now(), status: playout_status })
+                if (statusHistory.value.length > 300) {
+                    statusHistory.value.splice(0, statusHistory.value.length - 300)
+                }
                 playlistStore.setStatus(playout_status)
                 updateControlsForStatus(true)
 
@@ -357,15 +394,71 @@ watch(
     { immediate: true, flush: 'sync' },
 )
 
-const display = computed(() =>
-    playoutDisplay(
+const preview = computed(() => playoutStatusAt(statusHistory.value, displayNow.value.getTime()))
+
+const display = computed(() => {
+    const current = preview.value ?? {
+        media: playlistStore.current,
+        elapsed: playlistStore.elapsedSec,
+        progress: playlistStore.progressValue,
+    }
+
+    return playoutDisplay(
         configStore.playoutSaved.processing.mode,
         playlistStore.ingestRuns,
-        playlistStore.current,
-        playlistStore.elapsedSec,
-        playlistStore.progressValue,
+        current.media,
+        current.elapsed,
+        current.progress,
         scheduled.value,
-    ),
+    )
+})
+
+// Follow the preview rather than the engine so the title changes with the
+// clip the operator can actually see.
+const shownClip = computed(() => display.value.clip ?? playlistStore.current)
+
+const lastDisplayLogKey = ref('')
+watch(
+    () => {
+        const d = display.value
+        const p = preview.value
+        return [
+            configStore.playoutSaved.processing.mode,
+            playlistStore.ingestRuns ? 1 : 0,
+            d.clip?.source ?? '',
+            Math.floor(d.remaining ?? -1),
+            Math.floor(d.progress ?? -1),
+            p?.media?.source ?? '',
+            Math.floor((p?.elapsed ?? -1) * 2),
+        ].join('|')
+    },
+    (key) => {
+        if (key === lastDisplayLogKey.value) return
+        lastDisplayLogKey.value = key
+        const d = display.value
+        const p = preview.value
+        previewLog('display', {
+            mode: configStore.playoutSaved.processing.mode,
+            ingest: playlistStore.ingestRuns,
+            source: d.clip?.source,
+            in: d.clip?.in,
+            out: d.clip?.out,
+            elapsed: p?.elapsed,
+            remaining: d.remaining,
+            progress: d.progress,
+            previewSource: p?.media?.source,
+            previewMediaIn: p?.media?.in,
+            previewMediaOut: p?.media?.out,
+            previewLatencyMs: previewLatency.value,
+            useMoqPreview: useMoqPreview.value,
+            scheduledSource: scheduled.value?.clip?.source,
+            scheduledRemaining: scheduled.value?.remaining,
+            scheduledProgress: scheduled.value?.progress,
+            currentStoreSource: playlistStore.current?.source,
+            currentStoreElapsed: playlistStore.elapsedSec,
+        })
+    },
+    { immediate: true },
 )
 
 // Rundown playback is not tied to a playlist date: its queue lives in the
@@ -437,6 +530,8 @@ async function clock() {
 
 function resetStatus() {
     ingestStatusReceived.value = false
+    statusHistory.value = []
+    previewLatency.value = 0
     playlistStore.ingestInputs = []
     playlistStore.ingestRuns = false
     playlistStore.ingestListenerId = null
@@ -528,6 +623,7 @@ function runControl(button: PlayerControlButton) {
                             v-if="useMoqPreview"
                             audio-meter
                             @audio-level="moqAudioLevel = $event"
+                            @latency="setPreviewLatency"
                             @unavailable="onMoqUnavailable"
                             :key="configStore.channels[configStore.i]?.id"
                             :channel="configStore.channels[configStore.i]?.id"
@@ -539,6 +635,7 @@ function runControl(button: PlayerControlButton) {
                             live
                             :src="configStore.channels[configStore.i]?.preview_url ?? ''"
                             type="application/x-mpegURL"
+                            @latency="setPreviewLatency"
                         />
                     </div>
                 </div>
@@ -580,15 +677,11 @@ function runControl(button: PlayerControlButton) {
                                 v-else
                                 class="flex-1 font-bold text truncate content-center leading-5"
                                 :class="{
-                                    'text-base-content/60': playlistStore.current.ad,
+                                    'text-base-content/60': shownClip.ad,
                                 }"
-                                :title="playlistStore.current.title || filename(playlistStore.current.source)"
+                                :title="shownClip.title || filename(shownClip.source)"
                             >
-                                {{
-                                    playlistStore.current.title ||
-                                    filename(playlistStore.current.source) ||
-                                    t('control.noClip')
-                                }}
+                                {{ shownClip.title || filename(shownClip.source) || t('control.noClip') }}
                             </div>
                             <div class="flex-1 content-center leading-5 text-sm md:text-base">
                                 <strong> {{ t('player.duration') }}: </strong>

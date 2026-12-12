@@ -10,6 +10,7 @@ use ff_engine::{
     LogLevel, LogoConfig, LogoFade, OutputConfig, RecordingConfig, TextOverlayState,
 };
 use log::*;
+use serde_json::Value;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -255,6 +256,52 @@ async fn hls_watchdog(
     Ok(())
 }
 
+async fn apply_manual_automation(manager: &ChannelManager, event: &Value, channel: i32) {
+    debug!(channel = channel; "Graphics automation manual command: {event}");
+
+    if let Err(error) =
+        crate::player::graphics::manual::command_current(manager.clone(), event.clone()).await
+    {
+        warn!(channel = channel; "Graphics automation manual command failed: {error}");
+    }
+}
+
+fn spawn_manual_automation(
+    manager: ChannelManager,
+    mut events: Vec<(f64, Value)>,
+    start_at: f64,
+    channel: i32,
+    cancel: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if events.is_empty() {
+        return None;
+    }
+
+    events.sort_by(|left, right| left.0.total_cmp(&right.0));
+
+    Some(tokio::spawn(async move {
+        let mut previous_at = start_at;
+
+        for (at, event) in events {
+            let delay = (at - previous_at).max(0.0);
+
+            if delay > 0.0 {
+                tokio::select! {
+                    _ = sleep(Duration::from_secs_f64(delay)) => {}
+                    _ = cancel.cancelled() => break,
+                }
+            }
+
+            if cancel.is_cancelled() || !manager.is_alive.load(Ordering::SeqCst) {
+                break;
+            }
+
+            apply_manual_automation(&manager, &event, channel).await;
+            previous_at = at;
+        }
+    }))
+}
+
 async fn play_loop(
     manager: ChannelManager,
     config: &PlayoutConfig,
@@ -271,6 +318,22 @@ async fn play_loop(
     manual::begin_restore(&manager).await;
 
     while let Some(node) = node_sources.next().await {
+        manager
+            .playback_control
+            .lock()
+            .await
+            .prime_clip_position(0.0);
+        log::debug!(
+            channel = id;
+            "clip handoff: index={:?} source='{}' seek={:.3} out={:.3} duration={:.3} begin={:?} ad={}",
+            node.index,
+            node.source,
+            node.seek,
+            node.out,
+            node.duration,
+            node.begin,
+            node.ad
+        );
         *manager.current_media.lock().await = Some(node.clone());
 
         if cancel_token
@@ -329,7 +392,80 @@ async fn play_loop(
 
         let duration = playout_duration(&node);
         let is_ad = node.ad;
-        match playout
+        crate::player::graphics::manual::update_filename_text(&manager, &node.source).await;
+        let automation_config = manager.config.read().await.graphics_automation.clone();
+        let automation =
+            crate::player::graphics::automation::resolve_preview(&automation_config, &node);
+
+        if let Some(result) = &automation {
+            info!(
+                channel = id;
+                "Graphics automation rule {} matched {} with {} event(s)",
+                result.rule, node.source, result.events.len()
+            );
+            debug!(
+                channel = id;
+                "Graphics automation captures: {:?}",
+                result.captures
+            );
+        } else {
+            debug!(
+                channel = id;
+                "No graphics automation match for {}",
+                node.source
+            );
+        }
+
+        let automation = automation.map(|result| Value::Array(result.events));
+        let manual_events = automation
+            .as_ref()
+            .map(crate::player::graphics::automation::manual_events)
+            .unwrap_or_default();
+
+        // `at: "end"` fires when the clip finishes, right after playback ends
+        // and before the next clip's automation runs.
+        let (timed_events, mut end_events): (Vec<_>, Vec<_>) = manual_events
+            .into_iter()
+            .partition(|event| event.get("at").and_then(Value::as_str) != Some("end"));
+
+        let end_at = duration.map(|duration| node.graphics_elapsed + duration);
+        let mut immediate_manual = Vec::new();
+        let mut future_manual = Vec::new();
+
+        for event in timed_events {
+            let at = event.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+
+            if !at.is_finite() || at < 0.0 {
+                warn!(channel = id; "Graphics automation ignored invalid event time: {event}");
+                continue;
+            }
+
+            if end_at.is_some_and(|end_at| at >= end_at) {
+                debug!(channel = id; "Graphics automation ignored event past clip end: {event}");
+                continue;
+            }
+
+            if at <= node.graphics_elapsed {
+                immediate_manual.push(event);
+            } else {
+                future_manual.push((at, event));
+            }
+        }
+
+        for event in immediate_manual {
+            apply_manual_automation(&manager, &event, id).await;
+        }
+
+        let manual_cancel = CancellationToken::new();
+        let manual_task = spawn_manual_automation(
+            manager.clone(),
+            future_manual,
+            node.graphics_elapsed,
+            id,
+            manual_cancel.clone(),
+        );
+
+        let play_result = playout
             .play_clip(
                 node.source.clone(),
                 ClipPlaybackOptions {
@@ -352,12 +488,23 @@ async fn play_loop(
                             .graphics_browser
                             .as_ref()
                             .map(std::path::PathBuf::from),
+                        None,
                     ),
                 },
             )
-            .await
-            .map_err(engine_error)?
-        {
+            .await;
+
+        manual_cancel.cancel();
+
+        if let Some(task) = manual_task {
+            let _ = task.await;
+        }
+
+        for event in end_events.drain(..) {
+            apply_manual_automation(&manager, &event, id).await;
+        }
+
+        match play_result.map_err(engine_error)? {
             ClipResult::LiveEnded => {
                 info!(channel = id;
                     "Live input ended; reinitialize playlist at current time"

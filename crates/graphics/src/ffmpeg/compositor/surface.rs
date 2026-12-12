@@ -6,11 +6,17 @@ use ffmpeg_next::{format::Pixel, frame};
 
 use crate::{
     layout::{LayoutContext, PixelSizing},
+    scene::ClipWindow,
     surface::{ColorEncoding, SurfaceDescriptor},
 };
 
 use super::metadata::{copy_color_properties, describe_yuva};
-use super::overlay::{OverlayFrame, alpha_bounds, blend_overlay, chroma_alpha};
+use super::overlay::{
+    OverlayBounds, OverlayFrame, alpha_bounds, blend_overlay, blend_overlay_window, chroma_alpha,
+};
+
+type SurfaceGeometry = ((u32, u32), (i32, i32));
+type SurfaceGeometryKey = ((u32, u32), (u32, u32), (u32, u32));
 
 /// Immutable pixels and per-program-frame placement; safe to retain in bounded queues.
 #[derive(Clone)]
@@ -18,11 +24,15 @@ pub struct SurfaceFrame {
     pub(in crate::ffmpeg) surface: Arc<OverlayFrame>,
     pub(in crate::ffmpeg) x: i32,
     pub(in crate::ffmpeg) y: i32,
+    pub(in crate::ffmpeg) offset: (f64, f64),
+    pub(in crate::ffmpeg) scale: f64,
     pub(in crate::ffmpeg) opacity: f64,
+    /// Reference-canvas window the layer may paint into, aligned to even pixels.
+    pub(in crate::ffmpeg) clip: Option<ClipWindow>,
 }
 
 pub struct SurfaceScaleCache {
-    geometry: Option<((u32, u32), (u32, u32))>,
+    geometry: Option<SurfaceGeometryKey>,
     source: Option<Arc<OverlayFrame>>,
     scaled: Option<Arc<OverlayFrame>>,
     budget: usize,
@@ -70,7 +80,10 @@ impl SurfaceFrame {
         }
         self.x = other.x;
         self.y = other.y;
+        self.offset = other.offset;
+        self.scale = other.scale;
         self.opacity = other.opacity;
+        self.clip = other.clip;
 
         true
     }
@@ -95,11 +108,46 @@ impl SurfaceFrame {
         (self.surface.width, self.surface.height)
     }
 
+    fn geometry(&self, canvas: (u32, u32), destination: (u32, u32)) -> Result<SurfaceGeometry> {
+        ensure!(
+            self.scale.is_finite()
+                && self.scale >= 0.0
+                && self.offset.0.is_finite()
+                && self.offset.1.is_finite(),
+            "animated surface geometry is unsupported"
+        );
+        let width = ((f64::from(self.surface.width) * self.scale).round() as u32).max(2) & !1;
+        let height = ((f64::from(self.surface.height) * self.scale).round() as u32).max(2) & !1;
+        ensure!(
+            width <= 8192 && height <= 8192,
+            "animated surface dimensions are unsupported"
+        );
+        let x = self.x as f64
+            + (f64::from(self.surface.width) - f64::from(width)) / 2.0
+            + self.offset.0;
+        let y = self.y as f64
+            + (f64::from(self.surface.height) - f64::from(height)) / 2.0
+            + self.offset.1;
+        let (mapped_size, position) = LayoutContext::new(canvas, destination)?.yuva_geometry(
+            (width, height),
+            (x.round() as i32, y.round() as i32),
+            PixelSizing::ReferenceCanvas,
+        )?;
+
+        Ok((mapped_size, position))
+    }
+
     pub fn blend(&self, target: &mut frame::Video) {
         let mut overlay = self.surface.as_ref().as_ref();
-        overlay.x = self.x;
-        overlay.y = self.y;
-        blend_overlay(target, overlay, self.opacity);
+        overlay.x = (f64::from(self.x) + self.offset.0).round() as i32;
+        overlay.y = (f64::from(self.y) + self.offset.1).round() as i32;
+        match self.clip {
+            Some((clip_x, clip_y, clip_width, clip_height)) => {
+                let window = window_bounds(clip_x, clip_y, clip_width, clip_height);
+                blend_overlay_window(target, overlay, self.opacity, window);
+            }
+            None => blend_overlay(target, overlay, self.opacity),
+        }
     }
 
     /// Scale a prepared bitmap only when its resource changes. Scrolling and
@@ -115,21 +163,18 @@ impl SurfaceFrame {
             "surface reference canvas must be positive"
         );
         let destination = (target.width(), target.height());
-        if canvas == destination {
+        let (scaled_size, _) = self.geometry(canvas, destination)?;
+        if scaled_size == (self.surface.width, self.surface.height) {
             self.blend(target);
             return Ok(());
         }
-        if cache.geometry != Some((canvas, destination))
+        if cache.geometry != Some((canvas, destination, scaled_size))
             || !cache
                 .source
                 .as_ref()
                 .is_some_and(|source| Arc::ptr_eq(source, &self.surface))
         {
-            let ((width, height), _) = LayoutContext::new(canvas, destination)?.yuva_geometry(
-                self.dimensions(),
-                (self.x, self.y),
-                PixelSizing::ReferenceCanvas,
-            )?;
+            let (width, height) = scaled_size;
             ensure!(
                 width <= cache.max_dimension && height <= cache.max_dimension,
                 "scaled surface dimensions are unsupported"
@@ -185,19 +230,35 @@ impl SurfaceFrame {
             ensure!(bytes <= cache.budget, "scaled surface exceeds cache budget");
             cache.scaled = Some(scaled);
             cache.source = Some(self.surface.clone());
-            cache.geometry = Some((canvas, destination));
+            cache.geometry = Some((canvas, destination, scaled_size));
         }
         if let Some(surface) = &cache.scaled {
-            let (_, (x, y)) = LayoutContext::new(canvas, destination)?.yuva_geometry(
-                self.dimensions(),
-                (self.x, self.y),
-                PixelSizing::ReferenceCanvas,
-            )?;
+            let (_, (x, y)) = self.geometry(canvas, destination)?;
             let snapshot = Self {
                 surface: surface.clone(),
                 x,
                 y,
+                offset: (0.0, 0.0),
+                scale: 1.0,
                 opacity: self.opacity,
+                clip: self.clip.map(|(clip_x, clip_y, clip_width, clip_height)| {
+                    let x_ratio = f64::from(destination.0) / f64::from(canvas.0);
+                    let y_ratio = f64::from(destination.1) / f64::from(canvas.1);
+                    let left = (f64::from(clip_x) * x_ratio).floor() as i32;
+                    let top = (f64::from(clip_y) * y_ratio).floor() as i32;
+                    let width = ((f64::from(clip_x + clip_width as i32) * x_ratio).ceil() as i32
+                        - left)
+                        .max(0);
+                    let height = ((f64::from(clip_y + clip_height as i32) * y_ratio).ceil() as i32
+                        - top)
+                        .max(0);
+                    (
+                        left,
+                        top,
+                        width.clamp(0, i32::MAX) as u32,
+                        height.clamp(0, i32::MAX) as u32,
+                    )
+                }),
             };
             snapshot.blend(target);
         }
@@ -208,6 +269,21 @@ impl SurfaceFrame {
 
 /// Conservative YUVA/coverage storage plus row-alignment workspace. Compute in
 /// checked allocation-sized units before reserving memory or invoking FFmpeg.
+/// Clamp a clip window into a nonnegative, even-aligned destination rect.
+fn window_bounds(x: i32, y: i32, width: u32, height: u32) -> OverlayBounds {
+    let left = x.max(0) as usize & !1;
+    let top = y.max(0) as usize & !1;
+    let right = (i64::from(x) + i64::from(width)).max(left as i64) as usize;
+    let bottom = (i64::from(y) + i64::from(height)).max(top as i64) as usize;
+
+    OverlayBounds {
+        x: left,
+        y: top,
+        width: (right - left) & !1,
+        height: (bottom - top) & !1,
+    }
+}
+
 fn scaling_bytes(width: u32, height: u32) -> Result<(usize, usize)> {
     let width = usize::try_from(width)?;
     let height = usize::try_from(height)?;
@@ -246,7 +322,10 @@ mod tests {
             }),
             x: 0,
             y: 0,
+            offset: (0.0, 0.0),
+            scale: 1.0,
             opacity: 1.0,
+            clip: None,
         };
         // Scale by 512: the prepared image would be 524288 x 8192, exceeding
         // u32 arithmetic and the channel budget while the target stays small.
@@ -262,6 +341,34 @@ mod tests {
         assert_eq!(budget.usage(), before);
         assert!(cache.scaled.is_none());
         assert!(target.data(0).iter().all(|&value| value == 70));
+    }
+
+    #[test]
+    fn animated_scale_and_offset_shift_geometry_around_the_surface_center() {
+        let source = SurfaceFrame {
+            surface: Arc::new(OverlayFrame {
+                lease: None,
+                frame: frame::Video::new(Pixel::YUVA420P, 16, 16),
+                chroma_alpha: vec![255; 64],
+                bounds: OverlayBounds::full(16, 16),
+                width: 16,
+                height: 16,
+                x: 0,
+                y: 0,
+                opacity: 255,
+            }),
+            x: 100,
+            y: 50,
+            offset: (6.0, -4.0),
+            scale: 0.5,
+            opacity: 1.0,
+            clip: None,
+        };
+
+        assert_eq!(
+            source.geometry((100, 100), (100, 100)).unwrap(),
+            ((8, 8), (110, 50))
+        );
     }
 
     #[test]

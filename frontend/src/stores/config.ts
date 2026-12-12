@@ -32,7 +32,6 @@ export const useConfig = defineStore('config', {
         currentUser: 0,
         configUser: {} as User,
         timezone: 'UTC',
-        onetimeInfo: true,
         showPlayer: true,
         showRestartModal: false,
     }),
@@ -180,13 +179,13 @@ export const useConfig = defineStore('config', {
                 })
         },
 
-        async setPlayoutConfig(obj: any, scope?: 'ingest') {
+        async setPlayoutConfig(obj: any, scope?: 'ingest' | 'graphics_automation' | 'epg_rules') {
             const { timeToSeconds } = stringFormatter()
             const authStore = useAuth()
             const id = this.channels[this.i]?.id
 
-            if (scope === 'ingest') {
-                return authFetch<{ requires_restart: boolean }>(`/api/playout/config/${id}?scope=ingest`, {
+            if (scope === 'ingest' || scope === 'graphics_automation' || scope === 'epg_rules') {
+                return authFetch<{ requires_restart: boolean }>(`/api/playout/config/${id}?scope=${scope}`, {
                     method: 'PUT',
                     headers: { ...this.contentType, ...authStore.authHeader },
                     body: JSON.stringify(obj),

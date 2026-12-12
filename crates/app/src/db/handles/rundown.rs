@@ -1,4 +1,4 @@
-use sqlx::{Pool, Sqlite};
+use sqlx::{Pool, QueryBuilder, Sqlite};
 
 use crate::{
     db::models::{RundownItem, RundownState},
@@ -32,7 +32,7 @@ pub async fn select_rundown_items(
     from_position: Option<i64>,
 ) -> Result<Vec<RundownItem>, ProcessError> {
     const QUERY: &str = "SELECT id, channel_id, position, source, seek, out, duration,
-        duration_audio, title, ad, custom_filter, audio, created_at, updated_at
+        duration_audio, title, ad, custom_filter, audio, note, color, created_at, updated_at
         FROM rundown_items
         WHERE channel_id = $1 AND position >= $2
         ORDER BY position, id";
@@ -52,7 +52,7 @@ pub async fn select_rundown_item(
     item_id: i64,
 ) -> Result<Option<RundownItem>, ProcessError> {
     const QUERY: &str = "SELECT id, channel_id, position, source, seek, out, duration,
-        duration_audio, title, ad, custom_filter, audio, created_at, updated_at
+        duration_audio, title, ad, custom_filter, audio, note, color, created_at, updated_at
         FROM rundown_items WHERE channel_id = $1 AND id = $2";
 
     let item = sqlx::query_as::<_, RundownItem>(QUERY)
@@ -198,14 +198,16 @@ async fn item_position(
         .map_err(|_| ProcessError::Custom(format!("Rundown item {item_id} not found")))
 }
 
-/// Insert a new item after `after_position` (prepend with a negative value,
-/// append at the end when `None`).
-pub async fn insert_rundown_item(
+/// Insert the items in one transaction so they land consecutively after
+/// `after_position` (prepend with a negative value, append at the end when
+/// `None`). Positions shift once for the whole block, so a batch insert
+/// never needs one request per item.
+pub async fn insert_rundown_items(
     pool: &Pool<Sqlite>,
     channel_id: i32,
     after_position: Option<i64>,
-    item: &RundownItem,
-) -> Result<RundownItem, ProcessError> {
+    items: &[RundownItem],
+) -> Result<Vec<RundownItem>, ProcessError> {
     let mut tx = pool.begin().await?;
 
     let max = last_position(&mut tx, channel_id).await?;
@@ -215,39 +217,63 @@ pub async fn insert_rundown_item(
         None => max,
     };
 
-    sqlx::query(
-        "UPDATE rundown_items SET position = position + 1
-        WHERE channel_id = $1 AND position > $2",
-    )
-    .bind(channel_id)
-    .bind(target)
-    .execute(&mut *tx)
-    .await?;
+    if !items.is_empty() {
+        sqlx::query(
+            "UPDATE rundown_items SET position = position + $2
+            WHERE channel_id = $1 AND position > $3",
+        )
+        .bind(channel_id)
+        .bind(items.len() as i64)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     const INSERT: &str = "INSERT INTO rundown_items
-        (channel_id, position, source, seek, out, duration, duration_audio, title, ad, custom_filter, audio)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        (channel_id, position, source, seek, out, duration, duration_audio, title, ad, custom_filter, audio, note, color)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         RETURNING id, channel_id, position, source, seek, out, duration,
-        duration_audio, title, ad, custom_filter, audio, created_at, updated_at";
+        duration_audio, title, ad, custom_filter, audio, note, color, created_at, updated_at";
 
-    let inserted = sqlx::query_as::<_, RundownItem>(INSERT)
-        .bind(channel_id)
-        .bind(target + 1)
-        .bind(&item.source)
-        .bind(item.seek)
-        .bind(item.out)
-        .bind(item.duration)
-        .bind(item.duration_audio)
-        .bind(&item.title)
-        .bind(item.ad)
-        .bind(&item.custom_filter)
-        .bind(&item.audio)
-        .fetch_one(&mut *tx)
-        .await?;
+    let mut inserted = Vec::with_capacity(items.len());
+
+    for (index, item) in items.iter().enumerate() {
+        let row = sqlx::query_as::<_, RundownItem>(INSERT)
+            .bind(channel_id)
+            .bind(target + 1 + index as i64)
+            .bind(&item.source)
+            .bind(item.seek)
+            .bind(item.out)
+            .bind(item.duration)
+            .bind(item.duration_audio)
+            .bind(&item.title)
+            .bind(item.ad)
+            .bind(&item.custom_filter)
+            .bind(&item.audio)
+            .bind(&item.note)
+            .bind(&item.color)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        inserted.push(row);
+    }
 
     tx.commit().await?;
 
     Ok(inserted)
+}
+
+/// Insert a single item, delegating to the batch insert.
+pub async fn insert_rundown_item(
+    pool: &Pool<Sqlite>,
+    channel_id: i32,
+    after_position: Option<i64>,
+    item: &RundownItem,
+) -> Result<RundownItem, ProcessError> {
+    let mut inserted =
+        insert_rundown_items(pool, channel_id, after_position, std::slice::from_ref(item)).await?;
+
+    Ok(inserted.remove(0))
 }
 
 /// Replace the whole queue with the given items in one transaction. The
@@ -302,7 +328,8 @@ pub async fn update_rundown_item(
 ) -> Result<RundownItem, ProcessError> {
     const UPDATE: &str = "UPDATE rundown_items
         SET source = $3, seek = $4, out = $5, duration = $6, duration_audio = $7,
-            title = $8, ad = $9, custom_filter = $10, audio = $11, updated_at = unixepoch()
+            title = $8, ad = $9, custom_filter = $10, audio = $11,
+            note = $12, color = $13, updated_at = unixepoch()
         WHERE channel_id = $1 AND id = $2";
 
     let result = sqlx::query(UPDATE)
@@ -317,6 +344,8 @@ pub async fn update_rundown_item(
         .bind(item.ad)
         .bind(&item.custom_filter)
         .bind(&item.audio)
+        .bind(&item.note)
+        .bind(&item.color)
         .execute(pool)
         .await?;
 
@@ -331,43 +360,67 @@ pub async fn update_rundown_item(
         .ok_or_else(|| ProcessError::Custom(format!("Rundown item {item_id} not found")))
 }
 
-/// Delete an item and close the position gap.
+/// Delete the given items in one transaction and renumber the remaining
+/// rows, so positions stay dense after removing a scattered selection.
+/// Returns how many rows were deleted.
+pub async fn delete_rundown_items(
+    pool: &Pool<Sqlite>,
+    channel_id: i32,
+    item_ids: &[i64],
+) -> Result<u64, ProcessError> {
+    if item_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = pool.begin().await?;
+
+    let mut delete_builder =
+        QueryBuilder::<Sqlite>::new("DELETE FROM rundown_items WHERE channel_id = ");
+    delete_builder.push_bind(channel_id);
+    delete_builder.push(" AND id IN (");
+
+    for (index, item_id) in item_ids.iter().enumerate() {
+        delete_builder.push_bind(item_id);
+
+        if index != item_ids.len() - 1 {
+            delete_builder.push(", ");
+        }
+    }
+
+    delete_builder.push(")");
+
+    let result = delete_builder.build().execute(&mut *tx).await?;
+
+    // Positions stay dense so engine order and offsets remain stable.
+    let remaining: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM rundown_items WHERE channel_id = $1 ORDER BY position, id",
+    )
+    .bind(channel_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for (index, item_id) in remaining.iter().enumerate() {
+        sqlx::query("UPDATE rundown_items SET position = $2 WHERE channel_id = $1 AND id = $3")
+            .bind(channel_id)
+            .bind(index as i64)
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(result.rows_affected())
+}
+
+/// Delete a single item and close the position gap, delegating to the batch
+/// delete.
 pub async fn delete_rundown_item(
     pool: &Pool<Sqlite>,
     channel_id: i32,
     item_id: i64,
 ) -> Result<bool, ProcessError> {
-    let mut tx = pool.begin().await?;
-
-    let position: Option<i64> =
-        sqlx::query_scalar("SELECT position FROM rundown_items WHERE channel_id = $1 AND id = $2")
-            .bind(channel_id)
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-    let Some(position) = position else {
-        return Ok(false);
-    };
-
-    sqlx::query("DELETE FROM rundown_items WHERE channel_id = $1 AND id = $2")
-        .bind(channel_id)
-        .bind(item_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query(
-        "UPDATE rundown_items SET position = position - 1
-        WHERE channel_id = $1 AND position > $2",
-    )
-    .bind(channel_id)
-    .bind(position)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-
-    Ok(true)
+    Ok(delete_rundown_items(pool, channel_id, &[item_id]).await? > 0)
 }
 
 /// Move an item so it lands directly after the item that is currently at
@@ -472,6 +525,8 @@ mod tests {
             ad: false,
             custom_filter: String::new(),
             audio: String::new(),
+            note: None,
+            color: None,
             created_at: 0,
             updated_at: None,
         }
@@ -534,6 +589,79 @@ mod tests {
             .map(|item| item.position)
             .collect();
         assert_eq!(positions, [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn bulk_insert_lands_the_block_consecutively() {
+        let pool = pool().await;
+
+        for source in ["a", "b", "c"] {
+            insert_rundown_item(&pool, 1, None, &item(source))
+                .await
+                .unwrap();
+        }
+
+        let batch = [item("x"), item("y")];
+
+        insert_rundown_items(&pool, 1, Some(0), &batch)
+            .await
+            .unwrap();
+        assert_eq!(sources(&pool).await, ["a", "x", "y", "b", "c"]);
+
+        // A block appended at the end keeps its inner order.
+        insert_rundown_items(&pool, 1, None, &[item("tail")])
+            .await
+            .unwrap();
+        assert_eq!(sources(&pool).await, ["a", "x", "y", "b", "c", "tail"]);
+
+        // Prepending shifts every existing item once for the whole block.
+        insert_rundown_items(&pool, 1, Some(-1), &[item("top"), item("top2")])
+            .await
+            .unwrap();
+        assert_eq!(
+            sources(&pool).await,
+            ["top", "top2", "a", "x", "y", "b", "c", "tail"]
+        );
+
+        let positions: Vec<i64> = select_rundown_items(&pool, 1, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.position)
+            .collect();
+        assert_eq!(positions, [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_removes_a_scattered_selection_and_renumbers() {
+        let pool = pool().await;
+
+        for source in ["a", "b", "c", "d", "e"] {
+            insert_rundown_item(&pool, 1, None, &item(source))
+                .await
+                .unwrap();
+        }
+
+        let items = select_rundown_items(&pool, 1, None).await.unwrap();
+        let id_of = |source: &str| items.iter().find(|item| item.source == source).unwrap().id;
+
+        let deleted = delete_rundown_items(&pool, 1, &[id_of("b"), id_of("e")])
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(sources(&pool).await, ["a", "c", "d"]);
+
+        // Deleting an unknown id is a no-op, not an error.
+        assert_eq!(delete_rundown_items(&pool, 1, &[99999]).await.unwrap(), 0);
+        assert_eq!(sources(&pool).await, ["a", "c", "d"]);
+
+        let positions: Vec<i64> = select_rundown_items(&pool, 1, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.position)
+            .collect();
+        assert_eq!(positions, [0, 1, 2]);
     }
 
     #[tokio::test]

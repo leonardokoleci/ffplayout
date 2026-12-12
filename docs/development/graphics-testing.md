@@ -32,12 +32,12 @@ backward seeks, loop boundaries, finite hide/hold-last, memory pressure, scaled
 outputs, queued frame ownership, cancelled publication and preparation failures.
 
 Additional entrance-preparation regressions cover the first scheduled take before
-any scene is visible, finite repeat pauses, cancelled/stopped presentations and
-future retakes without displacement of an active presentation. The streamed
-fixture runs at 10 FPS; a deliberately unaligned repeat boundary makes the first
-visible program tick cross into the next source frame. Its selected pixels are
-compared with a separate sequential decode, not just checked for availability.
-Long gaps empty the decoder cache; a fixed prewarm target must park once ready.
+any scene is visible, cancelled/stopped presentations and future retakes without
+displacement of an active presentation. The streamed fixture runs at 10 FPS; a
+deliberately unaligned source boundary makes the first visible program tick cross
+into the next source frame. Its selected pixels are compared with a separate
+sequential decode, not just checked for availability. Long gaps between takes empty
+the decoder cache; a fixed prewarm target must park once ready.
 
 `hq_tagged_sources_keep_metadata_and_blend_in_cached_and_streaming_modes`
 prepares resized BT.709 Limited/Full FFV1 alpha sources and a six-second streamed
@@ -413,14 +413,12 @@ The 24/7 full-channel validation remains open.
 
 `Presentation::opacity_before_end` is checked against a proportionally fitted
 presentation for a 600 ms source with requested one-second entrance/exit fades,
-including manual Stop, exact end, already completed presentations, repeat pauses
-and a partially truncated final repeat. Earlier complete cycles must keep their
-original timing.
+including manual Stop, exact end and already completed presentations.
 
 CPU compositor pixel comparisons cover the short finite GIF reaching full
 opacity at its midpoint and fading before EOF. Additional schedule tests compare
 all three output planes for explicit duration beyond clip end and a truncated
-last repeat. Application and frontend tests check explicit/legacy durations,
+presentation. Application and frontend tests check explicit/legacy durations,
 shortened clips, manual Stop and same-layer retakes against the same boundaries.
 
 

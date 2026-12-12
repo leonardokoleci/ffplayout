@@ -1,6 +1,12 @@
+use ff_engine::MAX_MANUAL_LAYERS;
 use sqlx::SqlitePool;
 
-use crate::{db::models::GraphicLayer, utils::errors::ProcessError};
+use crate::{
+    db::models::{GraphicLayer, GraphicsTemplate},
+    utils::errors::ProcessError,
+};
+use serde_json::{Value, json};
+use sqlx::types::Json;
 
 pub async fn select_graphic_layers(
     pool: &SqlitePool,
@@ -27,10 +33,10 @@ pub async fn store_graphic_layers(
     expected: i64,
     layers: &[GraphicLayer],
 ) -> Result<i64, ProcessError> {
-    if layers.len() > 8 || expected == i64::MAX {
-        return Err(ProcessError::Custom(
-            "Graphics state exceeds its limits".into(),
-        ));
+    if layers.len() > MAX_MANUAL_LAYERS || expected == i64::MAX {
+        return Err(ProcessError::Custom(format!(
+            "Graphics state exceeds the layer limit ({MAX_MANUAL_LAYERS})"
+        )));
     }
 
     let mut transaction = pool.begin().await?;
@@ -61,6 +67,94 @@ pub async fn store_graphic_layers(
     transaction.commit().await?;
 
     Ok(expected + 1)
+}
+
+/// List reusable graphics templates, newest first.
+pub async fn select_graphics_templates(
+    pool: &SqlitePool,
+) -> Result<Vec<GraphicsTemplate>, ProcessError> {
+    Ok(sqlx::query_as(
+        "SELECT id, name, settings, created FROM config_graphics_templates ORDER BY id DESC",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Create or replace a template by name. A template holds a whole set of
+/// picked layers (`{ "layers": [{ "name", "settings" }, ...] }`), bounded like
+/// the manual layer set. Bare settings are accepted for older clients.
+pub async fn upsert_graphics_template(
+    pool: &SqlitePool,
+    name: &str,
+    layers: &[Value],
+) -> Result<i32, ProcessError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Err(ProcessError::Custom(
+            "Template name must be within 1..200 characters".into(),
+        ));
+    }
+    if layers.is_empty() {
+        return Err(ProcessError::Custom(
+            "Select at least one layer for the template".into(),
+        ));
+    }
+    if layers.len() > MAX_MANUAL_LAYERS {
+        return Err(ProcessError::Custom(format!(
+            "Graphics template exceeds the layer limit ({MAX_MANUAL_LAYERS})"
+        )));
+    }
+    let settings = Json(json!({ "layers": layers }));
+    if settings.0.to_string().len() > 64 * 1024 {
+        return Err(ProcessError::Custom(
+            "Template settings are too large".into(),
+        ));
+    }
+
+    let id: i32 = sqlx::query_scalar(
+        "INSERT INTO config_graphics_templates (name, settings) VALUES ($1, $2)
+         ON CONFLICT(name) DO UPDATE SET settings = excluded.settings
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(&settings)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(id)
+}
+
+/// Template layers from the stored snapshot. Layers are stored as
+/// `{ name, settings }`; older single-layer templates and bare settings are
+/// wrapped so they keep working.
+pub fn template_layers(settings: &Value) -> Vec<Value> {
+    let layers = match settings.get("layers").and_then(Value::as_array) {
+        Some(layers) => layers.clone(),
+        None => vec![settings.clone()],
+    };
+
+    layers
+        .into_iter()
+        .map(|layer| {
+            if layer.get("settings").is_some_and(Value::is_object) {
+                layer
+            } else {
+                json!({ "name": "", "settings": layer })
+            }
+        })
+        .collect()
+}
+
+pub async fn delete_graphics_template(pool: &SqlitePool, id: i32) -> Result<(), ProcessError> {
+    let result = sqlx::query("DELETE FROM config_graphics_templates WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(ProcessError::Custom("Unknown graphics template".into()));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

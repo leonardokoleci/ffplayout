@@ -82,6 +82,8 @@ pub async fn select_configuration(
         processing.logo_high_quality AS processing_logo_high_quality,
         processing.graphics_cache_mib AS processing_graphics_cache_mib,
         processing.graphics_browser AS processing_graphics_browser,
+        COALESCE(processing.graphics_automation, '{\"enable\":false,\"rules\":[]}') AS processing_graphics_automation,
+        COALESCE(processing.epg_rules, '{\"enable\":false,\"rules\":[]}') AS processing_epg_rules,
         audio.volume AS processing_volume,
         audio.loudness_scope AS processing_loudness_scope,
         audio.compressor_ratio AS processing_compressor_ratio,
@@ -118,7 +120,6 @@ pub async fn select_configuration(
         storage.filler AS storage_filler,
         storage.extensions AS storage_extensions,
         storage.shuffle AS storage_shuffle,
-        text.id AS text_preset_id,
         task.enable AS task_enable, task.path AS task_path,
         output.id AS output_id
     FROM config c
@@ -130,7 +131,6 @@ pub async fn select_configuration(
     JOIN config_audio audio ON audio.config_id = c.id
     JOIN config_playlist playlist ON playlist.config_id = c.id
     JOIN config_storage storage ON storage.config_id = c.id
-    LEFT JOIN config_text_presets text ON text.config_id = c.id AND text.persistent = 1
     JOIN config_task task ON task.config_id = c.id
     JOIN config_output output ON output.id = (SELECT id FROM config_output WHERE config_id = c.id AND (active = 1 OR configured = 1) ORDER BY active DESC, priority, id LIMIT 1)
     WHERE c.channel_id = $1";
@@ -273,7 +273,7 @@ pub async fn update_configuration_on(
         .bind(id).bind(config.logging.ffmpeg_level).bind(config.logging.ingest_level)
         .bind(config.logging.detect_silence).bind(config.logging.ignore_lines.join(";"))
         .execute(&mut *connection).await?;
-    sqlx::query("UPDATE config_processing SET mode = $2, add_logo = $3, logo = $4, logo_scale = $5, logo_opacity = $6, logo_position = $7, vtt_enable = $8, vtt_dummy = $9, vtt_name = $10, vtt_language = $11, vtt_default = $12, logo_high_quality = $13, graphics_cache_mib = $14, graphics_browser = $15 WHERE config_id = $1")
+    sqlx::query("UPDATE config_processing SET mode = $2, add_logo = $3, logo = $4, logo_scale = $5, logo_opacity = $6, logo_position = $7, vtt_enable = $8, vtt_dummy = $9, vtt_name = $10, vtt_language = $11, vtt_default = $12, logo_high_quality = $13, graphics_cache_mib = $14, graphics_browser = $15, graphics_automation = $16, epg_rules = $17 WHERE config_id = $1")
         .bind(id).bind(config.processing.mode.to_string()).bind(config.processing.add_logo)
         .bind(config.processing.logo).bind(config.processing.logo_scale)
         .bind(config.processing.logo_opacity).bind(config.processing.logo_position)
@@ -281,7 +281,10 @@ pub async fn update_configuration_on(
         .bind(config.processing.vtt_name).bind(config.processing.vtt_language)
         .bind(config.processing.vtt_default)
         .bind(config.processing.logo_high_quality).bind(config.processing.graphics_cache_mib)
-        .bind(config.processing.graphics_browser).execute(&mut *connection).await?;
+        .bind(config.processing.graphics_browser)
+        .bind(serde_json::to_string(&config.graphics_automation)?)
+        .bind(serde_json::to_string(&config.epg_rules)?)
+        .execute(&mut *connection).await?;
     sqlx::query("UPDATE config_audio SET volume = $2, loudness_enable = $3, loudness_target_lufs = $4, loudness_dead_band_lu = $5, loudness_max_gain_db = $6, loudness_max_attenuation_db = $7, loudness_gain_up_db_per_second = $8, loudness_gain_down_db_per_second = $9, loudness_silence_gate_lufs = $10, loudness_true_peak_ceiling_dbtp = $11, loudness_scope = $12, compressor_ratio = $13, compressor_threshold_dbfs = $14, pause_threshold_dbfs = $15, compressor_attack_ms = $16, compressor_hold_ms = $17, compressor_release_ms = $18, compressor_strong_release_ms = $19, compressor_knee_db = $20, pause_hold_ms = $21, pause_return_delay_ms = $22, loudness_output_max_correction_db = $23, loudness_output_gain_up_db_per_second = $24, loudness_output_gain_down_db_per_second = $25 WHERE config_id = $1")
         .bind(id).bind(config.audio.volume).bind(config.audio.loudness_scope != "off")
         .bind(config.audio.loudness_target_lufs).bind(config.audio.loudness_dead_band_lu)
@@ -392,7 +395,6 @@ pub async fn update_configuration_on(
     .bind(config.storage.shuffle)
     .execute(&mut *connection)
     .await?;
-    activate_text_preset(connection, id, config.text.preset_id).await?;
     sqlx::query("UPDATE config_task SET enable = $2, path = $3 WHERE config_id = $1")
         .bind(id)
         .bind(config.task.enable)
@@ -427,34 +429,6 @@ async fn activate_output(
     }
 
     Ok(result)
-}
-
-async fn activate_text_preset(
-    connection: &mut SqliteConnection,
-    config_id: i32,
-    preset_id: Option<i32>,
-) -> Result<(), ProcessError> {
-    sqlx::query("UPDATE config_text_presets SET persistent = 0 WHERE config_id = $1")
-        .bind(config_id)
-        .execute(&mut *connection)
-        .await?;
-
-    if let Some(preset_id) = preset_id {
-        let result = sqlx::query(
-            "UPDATE config_text_presets SET persistent = 1 WHERE config_id = $1 AND id = $2",
-        )
-        .bind(config_id)
-        .bind(preset_id)
-        .execute(&mut *connection)
-        .await?;
-        if result.rows_affected() != 1 {
-            return Err(ProcessError::Custom(format!(
-                "Text preset {preset_id} does not belong to config {config_id}"
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 pub async fn update_configuration_volume(
@@ -626,7 +600,7 @@ mod tests {
                 processing_logo = 'custom/logo.png', ingest_enable = 1,
                 ingest_url = 'rtmp://127.0.0.1:1940/live/test',
                 playlist_length = '12:00:00', storage_filler = 'C:/custom/filler.mp4',
-                text_preset_id = 4, task_enable = 1, task_path = '/opt/task', output_id = 2;
+                task_enable = 1, task_path = '/opt/task', output_id = 2;
              UPDATE audio_config SET volume = 0.42, live_loudness_enable = 1,
                 live_loudness_target_lufs = -19.0, live_loudness_dead_band_lu = 0.75,
                 live_loudness_max_gain_db = 5.0, live_loudness_max_attenuation_db = -9.0,
@@ -680,7 +654,6 @@ mod tests {
         assert_eq!(migrated_listener.2, 100);
         assert_eq!(config.playlist_length, "12:00:00");
         assert_eq!(config.storage_filler, "C:/custom/filler.mp4");
-        assert_eq!(config.text_preset_id, Some(4));
         assert!(config.task_enable);
         assert_eq!(config.task_path, "/opt/task");
         assert_eq!(config.output_id, 2);
@@ -700,7 +673,7 @@ mod tests {
         let old_tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN
              ('global', 'roles', 'user', 'user_channels', 'refresh_tokens',
-              'outputs', 'configurations', 'audio_config', 'recordings', 'text_presets',
+              'outputs', 'configurations', 'audio_config', 'recordings',
               'config_ingest')",
         )
         .fetch_one(&pool)
@@ -935,41 +908,6 @@ mod tests {
         );
         transaction.rollback().await.unwrap();
         assert_eq!(select_configuration(&pool, 1).await.unwrap().output_id, 2);
-    }
-
-    #[tokio::test]
-    async fn text_preset_selection_is_unique_and_can_be_cleared() {
-        let pool = pool().await;
-        assert_eq!(
-            select_configuration(&pool, 1).await.unwrap().text_preset_id,
-            None
-        );
-
-        let mut transaction = pool.begin().await.unwrap();
-        activate_text_preset(&mut transaction, 1, Some(1))
-            .await
-            .unwrap();
-        transaction.commit().await.unwrap();
-        assert_eq!(
-            select_configuration(&pool, 1).await.unwrap().text_preset_id,
-            Some(1)
-        );
-        assert!(
-            sqlx::query("UPDATE config_text_presets SET persistent = 1 WHERE id = 2")
-                .execute(&pool)
-                .await
-                .is_err()
-        );
-
-        let mut transaction = pool.begin().await.unwrap();
-        activate_text_preset(&mut transaction, 1, None)
-            .await
-            .unwrap();
-        transaction.commit().await.unwrap();
-        assert_eq!(
-            select_configuration(&pool, 1).await.unwrap().text_preset_id,
-            None
-        );
     }
 
     #[tokio::test]

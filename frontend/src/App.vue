@@ -7,6 +7,7 @@ import { useHead } from '@unhead/vue'
 import { useIndex } from '@/stores/index'
 
 import AlertMsg from '@/components/utils/AlertMsg.vue'
+import ConfirmDialog from '@/components/utils/ConfirmDialog.vue'
 import HeaderMenu from '@/components/HeaderMenu.vue'
 
 const { locale } = useI18n()
@@ -60,5 +61,6 @@ const mainClass = computed(() => (showHeader.value ? 'h-[calc(100%-52px)]' : 'h-
         </main>
 
         <AlertMsg />
+        <ConfirmDialog />
     </div>
 </template>

@@ -41,6 +41,7 @@ node_modules
 .env
 dist
 .eslintcache
+.vite/
 *.tgz
 .yarn-integrity
 sw.*
@@ -51,6 +52,12 @@ tv-media
 tv-media/
 Videos
 Videos/
+# local runtime data: channel media, generated playlists, local FFmpeg builds
+/media/
+/playlists/
+/ffmpeg-nvenc12/
+*.dll
+
 *.tar*
 home
 home/

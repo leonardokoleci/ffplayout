@@ -1,7 +1,6 @@
 use std::{error::Error, fmt, str::FromStr};
 
 use chrono_tz::Tz;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, Pool, Row, Sqlite, sqlite::SqliteRow, types::Json};
@@ -19,6 +18,15 @@ pub struct GraphicLayer {
     pub settings: Json<Value>,
     pub running: bool,
     pub visible: bool,
+}
+
+/// A reusable manual graphics template: a name plus the picked layer set.
+#[derive(Clone, Debug, Serialize, Deserialize, FromRow)]
+pub struct GraphicsTemplate {
+    pub id: i32,
+    pub name: String,
+    pub settings: Json<Value>,
+    pub created: String,
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize, sqlx::FromRow)]
@@ -132,6 +140,10 @@ pub struct RundownItem {
     pub ad: bool,
     pub custom_filter: String,
     pub audio: String,
+    /// Operator annotation shown under the row title.
+    pub note: Option<String>,
+    /// Color code from the fixed rundown palette; empty/NULL is uncolored.
+    pub color: Option<String>,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }
@@ -262,124 +274,6 @@ impl FromRow<'_, SqliteRow> for Role {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, sqlx::FromRow)]
-#[serde(default)]
-pub struct TextPreset {
-    #[sqlx(default)]
-    #[serde(default)]
-    pub id: i32,
-    pub channel_id: i32,
-    #[sqlx(default)]
-    #[serde(default)]
-    pub persistent: bool,
-    pub name: String,
-    pub text: String,
-    pub use_filename: bool,
-    pub font_family: String,
-    pub font_weight: String,
-    pub filename_regex: String,
-    pub position_x: String,
-    pub position_y: String,
-    pub font_size: f32,
-    pub line_spacing: f32,
-    pub text_color: String,
-    pub text_opacity: f64,
-    pub background_enabled: bool,
-    pub background_color: String,
-    pub background_opacity: f64,
-    pub background_padding: u32,
-    pub opacity: f64,
-    pub scroll_direction: String,
-    pub scroll_speed: u32,
-    pub scroll_repeat: i32,
-    pub fade_in_seconds: f64,
-    pub fade_out_seconds: f64,
-}
-
-impl Default for TextPreset {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            channel_id: 1,
-            persistent: false,
-            name: String::new(),
-            text: String::new(),
-            use_filename: false,
-            font_family: "DejaVu Sans".to_string(),
-            font_weight: "normal".to_string(),
-            filename_regex: r"^.+[/\\](.*)(.mp4|.mkv|.webm)$".to_string(),
-            position_x: "center".to_string(),
-            position_y: "end:72".to_string(),
-            font_size: 24.0,
-            line_spacing: 4.0,
-            text_color: "#ffffff".to_string(),
-            text_opacity: 1.0,
-            background_enabled: false,
-            background_color: "#000000".to_string(),
-            background_opacity: 0.8,
-            background_padding: 4,
-            opacity: 1.0,
-            scroll_direction: "none".to_string(),
-            scroll_speed: 100,
-            scroll_repeat: -1,
-            fade_in_seconds: 0.0,
-            fade_out_seconds: 0.0,
-        }
-    }
-}
-
-impl TextPreset {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("text preset name must not be empty".to_string());
-        }
-        if !self.font_size.is_finite() || self.font_size <= 0.0 {
-            return Err("text font size must be a positive number".to_string());
-        }
-        if self.font_family.trim().is_empty() {
-            return Err("text font family must not be empty".to_string());
-        }
-        if !matches!(self.font_weight.as_str(), "normal" | "semibold" | "bold") {
-            return Err("invalid text font weight".to_string());
-        }
-        if !self.line_spacing.is_finite() || self.line_spacing < 0.0 {
-            return Err("text line spacing must not be negative".to_string());
-        }
-        for (name, value) in [
-            ("text opacity", self.text_opacity),
-            ("background opacity", self.background_opacity),
-            ("opacity", self.opacity),
-        ] {
-            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                return Err(format!("{name} must be between 0 and 1"));
-            }
-        }
-        if !self.fade_in_seconds.is_finite() || self.fade_in_seconds < 0.0 {
-            return Err("fade-in duration must not be negative".to_string());
-        }
-        if !self.fade_out_seconds.is_finite() || self.fade_out_seconds < 0.0 {
-            return Err("fade-out duration must not be negative".to_string());
-        }
-        if !matches!(
-            self.scroll_direction.as_str(),
-            "none" | "left_to_right" | "right_to_left"
-        ) {
-            return Err("invalid text scroll direction".to_string());
-        }
-        if self.scroll_direction != "none" && self.scroll_speed == 0 {
-            return Err("text scroll speed must be greater than zero".to_string());
-        }
-        if self.scroll_repeat < -1 {
-            return Err("text scroll repeat must be -1 or greater".to_string());
-        }
-        if self.use_filename {
-            Regex::new(&self.filename_regex)
-                .map_err(|error| format!("invalid filename regex: {error}"))?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, sqlx::FromRow)]
 /// Flattened read model assembled from the thematic `config_*` tables.
 ///
@@ -415,6 +309,10 @@ pub struct Configuration {
     pub processing_graphics_cache_mib: u32,
     #[serde(default)]
     pub processing_graphics_browser: Option<String>,
+    #[serde(default)]
+    pub processing_graphics_automation: String,
+    #[serde(default)]
+    pub processing_epg_rules: String,
     pub processing_volume: f64,
     pub processing_loudness_scope: String,
     pub processing_compressor_ratio: f64,
@@ -459,8 +357,6 @@ pub struct Configuration {
     pub storage_extensions: String,
     pub storage_shuffle: bool,
 
-    pub text_preset_id: Option<i32>,
-
     pub task_enable: bool,
     pub task_path: String,
 
@@ -493,6 +389,10 @@ impl Configuration {
             processing_logo_high_quality: config.processing.logo_high_quality,
             processing_graphics_cache_mib: config.processing.graphics_cache_mib,
             processing_graphics_browser: config.processing.graphics_browser,
+            processing_graphics_automation: serde_json::to_string(&config.graphics_automation)
+                .unwrap_or_else(|_| r#"{"enable":false,"rules":[]}"#.to_string()),
+            processing_epg_rules: serde_json::to_string(&config.epg_rules)
+                .unwrap_or_else(|_| r#"{"enable":false,"rules":[]}"#.to_string()),
             processing_volume: config.audio.volume,
             processing_loudness_scope: config.audio.loudness_scope.clone(),
             processing_compressor_ratio: config.audio.compressor_ratio,
@@ -539,7 +439,6 @@ impl Configuration {
             storage_filler: config.storage.filler,
             storage_extensions: config.storage.extensions.join(";"),
             storage_shuffle: config.storage.shuffle,
-            text_preset_id: config.text.preset_id,
             task_enable: config.task.enable,
             task_path: config.task.path.to_string_lossy().to_string(),
             output_id: config.output.id,

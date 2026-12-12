@@ -7,6 +7,7 @@ use std::{
 };
 
 use ff_engine::{ClipGraphics, ManualChange};
+use ff_graphics::playback::{AnimationPreset, AnimationSpec};
 use log::warn;
 use serde_json::Value;
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -17,7 +18,41 @@ use crate::{
     utils::errors::ServiceError,
 };
 
-use super::{super::microseconds, preparation};
+use super::{
+    super::{animation_track_from_settings, microseconds},
+    preparation,
+};
+
+fn animation_duration(spec: AnimationSpec) -> Option<u64> {
+    (spec.preset != AnimationPreset::None && spec.duration_us > 0).then_some(spec.duration_us)
+}
+
+pub(super) fn control_fades(settings: &Value, operation: &str) -> Option<(u64, u64)> {
+    if operation == "reload" {
+        return None;
+    }
+
+    let fade_time = |key| {
+        settings.get(key).map_or(Some(0), |value| {
+            value
+                .as_f64()
+                .and_then(|seconds| microseconds(seconds).ok())
+                .map(|time| time as u64)
+        })
+    };
+    let legacy_fades = fade_time("fade_in")
+        .zip(fade_time("fade_out"))
+        .unwrap_or((0, 0));
+    let animation = animation_track_from_settings(settings).unwrap_or_default();
+    let in_us = animation_duration(animation.in_animation);
+    let out_us = animation_duration(animation.out_animation);
+
+    if in_us.is_none() && out_us.is_none() {
+        return Some(legacy_fades);
+    }
+
+    None
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct ManualState {
@@ -35,6 +70,18 @@ impl ManualState {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&row.layer_id)
             == Some(&row.settings.0)
+    }
+
+    /// Text content the runtime currently shows for a layer, if any.
+    pub(super) fn loaded_text(&self, id: i64) -> Option<String> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .and_then(|settings| settings.get("text"))
+            .and_then(|text| text.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
     }
 
     pub(super) fn error(&self, id: i64) -> Option<String> {
@@ -98,15 +145,7 @@ pub(super) fn change(
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?;
     // Invalid stored fade values must not prevent Stop/Hide from working.
-    let fade_time = |key| {
-        row.settings.get(key).map_or(Some(0), |value| {
-            value
-                .as_f64()
-                .and_then(|seconds| microseconds(seconds).ok())
-                .map(|time| time as u64)
-        })
-    };
-    let fade_times_us = fade_time("fade_in").zip(fade_time("fade_out"));
+    let fade_times_us = control_fades(&row.settings, operation);
     manager
         .manual_graphics
         .change(
@@ -117,7 +156,6 @@ pub(super) fn change(
                 position,
                 opacity,
                 z,
-                visible: Some(row.visible),
                 fade_times_us,
             },
         )
@@ -142,10 +180,6 @@ pub(super) fn activate(
             .map_err(|error| ServiceError::Conflict(error.to_string()))?;
     } else {
         change(manager, row, "start")?;
-    }
-
-    if !row.visible {
-        change(manager, row, "visibility")?;
     }
 
     manager
@@ -199,11 +233,30 @@ pub(crate) async fn begin_restore(manager: &ChannelManager) {
                     continue;
                 }
             };
-            let Some(row) =
-                row.filter(|row| row.running && row.visible && !manager.manual_state.loaded(row))
+            let Some(mut row) = row.filter(|row| row.running && !manager.manual_state.loaded(row))
             else {
                 continue;
             };
+
+            // A use-filename layer cannot resolve without media; the per-clip
+            // content updater starts it with the first clip instead.
+            let needs_media = row
+                .settings
+                .get("text")
+                .and_then(|text| text.get("use_filename"))
+                .and_then(Value::as_bool)
+                == Some(true)
+                && row
+                    .settings
+                    .get("text")
+                    .and_then(|text| text.get("text"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|text| text.trim().is_empty());
+            if needs_media && manager.current_media.lock().await.is_none() {
+                continue;
+            }
+            super::resolve_filename_text(&manager, &mut row, false).await;
+
             let result = match preparation::prepare(&manager, row.settings.0.clone()).await {
                 Ok(prepared)
                     if manager.manual_state.epoch.load(Ordering::Acquire) == epoch
