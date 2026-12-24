@@ -71,6 +71,15 @@ function colorTitle(color: string) {
     return t(`player.color${color.charAt(0).toUpperCase()}${color.slice(1)}`)
 }
 
+/** A stop is a black/silence block: it is a queue item without a source. */
+function isStop(item: RundownItem) {
+    return !item.source
+}
+
+function rowTitle(item: RundownItem) {
+    return isStop(item) ? (item.title || t('player.stop')) : (item.title || filename(item.source))
+}
+
 const props = defineProps({
     editItem: {
         type: Function,
@@ -627,7 +636,116 @@ async function jumpTo(item: RundownItem) {
         await rundownStore.fetchQueue()
     }
 }
+
+// Right-click context menu: quick actions for a row (insert stop after,
+// jump, delete) and for the area below the list (insert stop at the end).
+const contextMenu = ref({ show: false, x: 0, y: 0, item: null as RundownItemView | null })
+
+interface ContextMenuEntry {
+    id: string
+    icon: string
+    label: string
+    disabled?: boolean
+}
+
+const contextMenuEntries = computed<ContextMenuEntry[]>(() => {
+    const menu = contextMenu.value
+    const entries: ContextMenuEntry[] = []
+
+    if (!menu.item) {
+        entries.push({ id: 'add-stop-end', icon: 'bi-stop-circle', label: 'player.addStopAtEnd' })
+
+        return entries
+    }
+
+    entries.push({ id: 'add-stop', icon: 'bi-stop-circle', label: 'player.addStopAfter' })
+    entries.push({
+        id: 'jump',
+        icon: 'bi-box-arrow-in-right',
+        label: 'player.jump',
+        disabled: menu.item.id === rundownStore.headItemId,
+    })
+    entries.push({ id: 'delete', icon: 'bi-x-circle-fill', label: 'player.delete' })
+
+    return entries
+})
+
+// The right-clicked row acts alone when it does not belong to the current
+// selection, otherwise the selection stays untouched.
+function openRowContextMenu(event: MouseEvent, item: RundownItemView) {
+    event.preventDefault()
+    event.stopPropagation()
+
+    if (!selectedUids.value.includes(item.uid)) {
+        selectionAnchorUid = item.uid
+        selectedUids.value = [item.uid]
+    }
+
+    const menuWidth = 224
+    const x = Math.min(event.clientX, window.innerWidth - menuWidth - 8)
+    const y = Math.min(event.clientY, window.innerHeight - 150)
+
+    contextMenu.value = { show: true, x, y, item }
+}
+
+function openContainerContextMenu(event: MouseEvent) {
+    // Right-clicks on a row are handled by the row and stop propagation;
+    // everything else (empty area below the list) is the plain menu.
+    if ((event.target as HTMLElement).closest('li')) return
+
+    event.preventDefault()
+
+    contextMenu.value = { show: true, x: event.clientX, y: event.clientY, item: null }
+}
+
+function closeContextMenu() {
+    contextMenu.value.show = false
+}
+
+/** Insert a stop after the given position, or at the end when `null`. */
+async function insertStopAt(afterPosition: number | null) {
+    try {
+        const created = await rundownStore.addStop({ after_position: afterPosition })
+
+        await rundownStore.fetchQueue()
+
+        flashRows([String(created.id)])
+    } catch (error) {
+        indexStore.msgAlert('error', error instanceof Error ? error.message : String(error), 4)
+        await rundownStore.fetchQueue()
+    }
+}
+
+async function runContextAction(id: string) {
+    const menu = contextMenu.value
+
+    closeContextMenu()
+
+    if (!menu.item) {
+        if (id === 'add-stop-end') {
+            await insertStopAt(null)
+        }
+
+        return
+    }
+
+    switch (id) {
+        case 'add-stop':
+            await insertStopAt(menu.item.position)
+            break
+        case 'jump':
+            await jumpTo(menu.item)
+            break
+        case 'delete':
+            await deleteRundownItem(menu.item)
+            break
+    }
+}
 </script>
+<!--
+    Replace the <style> and <template> of RundownTable with these.
+    Keep your existing <script setup> untouched.
+-->
 <style>
 #sort-container .timeHidden {
     display: none !important;
@@ -650,154 +768,224 @@ async function jumpTo(item: RundownItem) {
             <span class="loading loading-spinner loading-lg" />
         </div>
 
-        <div
-            class="shrink-0 grid grid-cols-[85px_auto_85px_85px] 2md:grid-cols-[85px_auto_85px_85px_85px_85px_85px_85px_85px] bg-base-100 border-b border-base-content/30 rounded-tr-lg py-2 text-sm font-bold text-base-content/70"
-        >
-            <div class="px-3">
-                {{ t('player.start') }}
-            </div>
-            <div>
-                {{ t('player.file') }}
-            </div>
-            <div class="px-2 text-center">
-                {{ t('player.play') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.play') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.in') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.out') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.jump') }}
-            </div>
-            <div class="px-2 text-center">
-                {{ t('player.edit') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.delete') }}
+        <!--
+            Columns
+              small : start | file | play | jump | edit | delete
+              2md+  : start | file | play | duration | in | out | jump | edit | delete
+            minmax(0,1fr) lets the file name truncate instead of pushing the grid wider.
+        -->
+        <!--
+            Horizontal scroll wrapper: header and rows scroll together. The
+            wide 2md+ grid needs 8x85px of fixed columns, which does not fit
+            next to an open media drawer on smaller windows.
+        -->
+        <div class="min-h-0 flex-1 overflow-x-auto">
+            <div class="h-full flex flex-col min-w-[350px] 2md:min-w-[780px]">
+                <div
+                    class="shrink-0 grid grid-cols-[72px_minmax(0,1fr)_repeat(4,44px)] 2md:grid-cols-[85px_minmax(0,1fr)_repeat(7,85px)] bg-base-100 border-b border-base-content/30 rounded-tr-lg py-2 text-sm font-bold text-base-content/70"
+                >
+                    <div class="px-3">
+                        {{ t('player.start') }}
+                    </div>
+                    <div>
+                        {{ t('player.file') }}
+                    </div>
+                    <div class="px-0 2md:px-2 text-center" :title="t('player.play')">
+                        <i class="bi-play-fill 2md:hidden" aria-hidden="true" />
+                        <span class="sr-only 2md:not-sr-only">{{ t('player.play') }}</span>
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.duration') }}
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.in') }}
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.out') }}
+                    </div>
+                    <div class="px-0 2md:px-2 text-center" :title="t('player.jump')">
+                        <i class="bi-box-arrow-in-right 2md:hidden" aria-hidden="true" />
+                        <span class="sr-only 2md:not-sr-only">{{ t('player.jump') }}</span>
+                    </div>
+                    <div class="px-0 2md:px-2 text-center" :title="t('player.edit')">
+                        <i class="bi-pencil-square 2md:hidden" aria-hidden="true" />
+                        <span class="sr-only 2md:not-sr-only">{{ t('player.edit') }}</span>
+                    </div>
+                    <div class="px-0 2md:px-2 text-center" :title="t('player.delete')">
+                        <i class="bi-x-circle-fill 2md:hidden" aria-hidden="true" />
+                        <span class="sr-only 2md:not-sr-only">{{ t('player.delete') }}</span>
+                    </div>
+                </div>
+
+                <!-- Native drops and drag-over indicator for row and media drags;
+             the sortable drop event of VirtualList is not used anymore. -->
+                <div
+                    id="rundown-container"
+                    class="min-h-0 flex-1"
+                    @contextmenu="openContainerContextMenu"
+                    @dragover="onNativeDragOver"
+                    @dragleave="onNativeDragLeave"
+                    @drop="onNativeDrop"
+                >
+                    <VirtualList
+                        id="sort-container"
+                        ref="sortContainer"
+                        v-model="rundownStore.items"
+                        class="h-full overscroll-contain"
+                        :data-key="'uid'"
+                        :disabled="true"
+                        wrap-tag="ul"
+                        wrap-class="relative list-none text-sm"
+                        :tableMode="false"
+                        :animation="100"
+                    >
+                        <template #header>
+                            <div v-if="rundownStore.items.length === 0" class="is-empty relative">
+                                <div
+                                    class="absolute text-8xl short:text-6xl text-base-content/40 text-center w-full mt-10 short:mt-4"
+                                >
+                                    <i class="bi-box-arrow-in-down" />
+                                </div>
+                            </div>
+                            <div
+                                v-else-if="filtering && visibleCount === 0"
+                                class="relative py-8 text-center text-base-content/60"
+                            >
+                                {{ t('player.noMatches') }}
+                            </div>
+                        </template>
+                        <template #item="{ item, index }">
+                            <li
+                                :id="item.uid"
+                                :key="item.uid"
+                                draggable="true"
+                                class="grid grid-cols-[72px_minmax(0,1fr)_repeat(4,44px)] 2md:grid-cols-[85px_minmax(0,1fr)_repeat(7,85px)] odd:bg-base-200 border-b border-base-content/20 duration-500 transition-colors py-2 select-none cursor-default"
+                                :class="{
+                                    'bg-lime-500/30!': item.id === rundownStore.headItemId,
+                                    'bg-warning/40!': selectedUids.includes(item.uid),
+                                    'text-base-content/60': item.played,
+                                    'text-base-content/40': item.ad,
+                                    'hidden!': !rowVisible[index],
+                                }"
+                                @dragstart="handleRowDragStart($event, item)"
+                                @dragend="handleRowDragEnd"
+                                @mousedown="selectRundownRow(index, $event)"
+                                @click="onRowClick(index)"
+                                @contextmenu="openRowContextMenu($event, item)"
+                            >
+                                <div class="px-3 text-left">
+                                    {{ beginTime(item) }}
+                                </div>
+                                <div class="text-left min-w-0" :class="{ 'handle cursor-grab': width > 768 }">
+                                    <div class="flex items-center gap-1 min-w-0">
+                                        <i
+                                            v-if="isStop(item)"
+                                            class="bi-stop-circle-fill shrink-0"
+                                            :title="t('player.stop')"
+                                        />
+                                        <i
+                                            v-if="item.color"
+                                            class="bi-circle-fill shrink-0"
+                                            :class="rundownColorClass(item.color)"
+                                            :title="colorTitle(item.color)"
+                                        />
+                                        <span class="truncate">{{ rowTitle(item) }}</span>
+                                        <i
+                                            v-if="item.audio"
+                                            class="bi-music-note-beamed shrink-0"
+                                            :title="`${t('player.audio')}: ${filename(item.audio)}`"
+                                        />
+                                    </div>
+                                    <div v-if="item.note" class="truncate text-xs text-base-content/60">
+                                        {{ item.note }}
+                                    </div>
+                                </div>
+
+                                <!--
+                            Action cells: the button is stretched into the row padding
+                            (-my-2 py-2) so the tap target is ~36px high without changing the row height.
+                        -->
+                                <div class="text-center hover:text-base-content/70">
+                                    <button
+                                        v-if="!isStop(item)"
+                                        class="cursor-pointer w-full -my-2 py-2"
+                                        :title="t('player.play')"
+                                        :aria-label="t('player.play')"
+                                        @click="preview(item.source)"
+                                    >
+                                        <i class="bi-play-fill" />
+                                    </button>
+                                    <i v-else class="bi-dash" :title="t('player.stop')" />
+                                </div>
+                                <div class="text-center hidden 2md:block">{{ playTime(item) }}</div>
+                                <div class="text-center hidden 2md:block">
+                                    {{ secToHMS(item.in) }}
+                                </div>
+                                <div class="text-center hidden 2md:block">
+                                    {{ secToHMS(item.out) }}
+                                </div>
+                                <div class="text-center hover:text-base-content/70">
+                                    <button
+                                        v-if="item.id !== rundownStore.headItemId"
+                                        class="cursor-pointer w-full -my-2 py-2"
+                                        :title="t('player.jump')"
+                                        :aria-label="t('player.jump')"
+                                        @click="jumpTo(item)"
+                                    >
+                                        <i class="bi-box-arrow-in-right" />
+                                    </button>
+                                    <i
+                                        v-else
+                                        class="bi-broadcast text-lime-600"
+                                        :title="`${t('player.onAir')} · ${t('player.endsAt')} ${endsAt(item)}`"
+                                    />
+                                </div>
+                                <div class="text-center hover:text-base-content/70">
+                                    <button
+                                        class="cursor-pointer w-full -my-2 py-2"
+                                        :title="t('player.edit')"
+                                        :aria-label="t('player.edit')"
+                                        @click="editItem(item.id)"
+                                    >
+                                        <i class="bi-pencil-square" />
+                                    </button>
+                                </div>
+                                <div class="text-center text-base-content/80 hover:text-base-content/60">
+                                    <button
+                                        class="cursor-pointer w-full -my-2 py-2"
+                                        :title="t('player.delete')"
+                                        :aria-label="t('player.delete')"
+                                        @click="deleteRundownItem(item)"
+                                    >
+                                        <i class="bi-x-circle-fill" />
+                                    </button>
+                                </div>
+                            </li>
+                        </template>
+                    </VirtualList>
+                </div>
             </div>
         </div>
 
-        <!-- Native drops and drag-over indicator for row and media drags;
-             the sortable drop event of VirtualList is not used anymore. -->
-        <div
-            id="rundown-container"
-            class="min-h-0 flex-1"
-            @dragover="onNativeDragOver"
-            @dragleave="onNativeDragLeave"
-            @drop="onNativeDrop"
-        >
-            <VirtualList
-                id="sort-container"
-                ref="sortContainer"
-                v-model="rundownStore.items"
-                class="h-full"
-                :data-key="'uid'"
-                :disabled="true"
-                wrap-tag="ul"
-                wrap-class="relative list-none text-sm"
-                :tableMode="false"
-                :animation="100"
+        <div v-if="contextMenu.show">
+            <div
+                class="fixed inset-0 z-40 cursor-default"
+                @click="closeContextMenu"
+                @contextmenu.prevent="closeContextMenu"
+            />
+            <div
+                class="fixed z-50 w-56 rounded-box bg-base-100 p-1 shadow-xl border border-base-content/20"
+                :style="{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }"
             >
-                <template #header>
-                    <div v-if="rundownStore.items.length === 0" class="is-empty relative">
-                        <div class="absolute text-8xl text-base-content/40 text-center w-full mt-10">
-                            <i class="bi-box-arrow-in-down" />
-                        </div>
-                    </div>
-                    <div
-                        v-else-if="filtering && visibleCount === 0"
-                        class="relative py-8 text-center text-base-content/60"
-                    >
-                        {{ t('player.noMatches') }}
-                    </div>
-                </template>
-                <template #item="{ item, index }">
-                    <li
-                        :id="item.uid"
-                        :key="item.uid"
-                        draggable="true"
-                        class="grid grid-cols-[85px_auto_85px_85px] 2md:grid-cols-[85px_auto_85px_85px_85px_85px_85px_85px_85px] odd:bg-base-200 border-b border-base-content/20 duration-500 transition-colors py-2 select-none cursor-default"
-                        :class="{
-                            'bg-lime-500/30!': item.id === rundownStore.headItemId,
-                            'bg-warning/40!': selectedUids.includes(item.uid),
-                            'text-base-content/60': item.played,
-                            'text-base-content/40': item.ad,
-                            'hidden!': !rowVisible[index],
-                        }"
-                        @dragstart="handleRowDragStart($event, item)"
-                        @dragend="handleRowDragEnd"
-                        @mousedown="selectRundownRow(index, $event)"
-                        @click="onRowClick(index)"
-                    >
-                        <div class="px-3 text-left">
-                            {{ beginTime(item) }}
-                        </div>
-                        <div class="text-left min-w-0" :class="{ 'handle cursor-grab': width > 768 }">
-                            <div class="flex items-center gap-1 min-w-0">
-                                <i
-                                    v-if="item.color"
-                                    class="bi-circle-fill shrink-0"
-                                    :class="rundownColorClass(item.color)"
-                                    :title="colorTitle(item.color)"
-                                />
-                                <span class="truncate">{{ item.title || filename(item.source) }}</span>
-                                <i
-                                    v-if="item.audio"
-                                    class="bi-music-note-beamed shrink-0"
-                                    :title="`${t('player.audio')}: ${filename(item.audio)}`"
-                                />
-                            </div>
-                            <div v-if="item.note" class="truncate text-xs text-base-content/60">
-                                {{ item.note }}
-                            </div>
-                        </div>
-                        <div class="text-center hover:text-base-content/70">
-                            <button class="cursor-pointer" @click="preview(item.source)">
-                                <i class="bi-play-fill" />
-                            </button>
-                        </div>
-                        <div class="text-center hidden 2md:block">{{ playTime(item) }}</div>
-                        <div class="text-center hidden 2md:block">
-                            {{ secToHMS(item.in) }}
-                        </div>
-                        <div class="text-center hidden 2md:block">
-                            {{ secToHMS(item.out) }}
-                        </div>
-                        <div class="text-center hidden 2md:block hover:text-base-content/70">
-                            <button
-                                v-if="item.id !== rundownStore.headItemId"
-                                class="cursor-pointer"
-                                :title="t('player.jump')"
-                                @click="jumpTo(item)"
-                            >
-                                <i class="bi-box-arrow-in-right" />
-                            </button>
-                            <i
-                                v-else
-                                class="bi-broadcast text-lime-600"
-                                :title="`${t('player.onAir')} · ${t('player.endsAt')} ${endsAt(item)}`"
-                            />
-                        </div>
-                        <div class="text-center hover:text-base-content/70">
-                            <button class="cursor-pointer" @click="editItem(item.id)">
-                                <i class="bi-pencil-square" />
-                            </button>
-                        </div>
-                        <div
-                            class="text-center hidden 2md:block justify-center text-base-content/80 hover:text-base-content/60"
-                        >
-                            <button class="cursor-pointer" @click="deleteRundownItem(item)">
-                                <i class="bi-x-circle-fill" />
-                            </button>
-                        </div>
+                <ul class="menu menu-sm p-0">
+                    <li v-for="entry in contextMenuEntries" :key="entry.id">
+                        <button :disabled="entry.disabled" class="rounded-sm" @click="runContextAction(entry.id)">
+                            <i class="bi" :class="entry.icon" />
+                            {{ t(entry.label) }}
+                        </button>
                     </li>
-                </template>
-            </VirtualList>
+                </ul>
+            </div>
         </div>
     </div>
 </template>

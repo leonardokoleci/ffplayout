@@ -658,42 +658,103 @@ function epgBasename(source: string) {
     return source.split(/[\\/]/).pop() ?? source
 }
 
-/** Collapse consecutive items matching the same enabled EPG rule into one
- * programme. Uses the rule title and the first start / last stop. Rules are
- * tried in order and the first match wins, missing rules leave items as-is. */
+/** Collapse consecutive items matching the same enabled group rule into one
+ * programme, and apply remove/add rules to the exported titles. Transform
+ * rules run first in list order (remove, then add), grouping matches on the
+ * cleaned title. Missing rules leave items as-is. */
 function groupEpgEntries(entries: EpgRawEntry[]): EpgEntry[] {
     const config = configStore.playout.epg_rules
 
-    const fieldText = (entry: EpgRawEntry, field: string) => {
+    type CompiledEpgRule = {
+        kind: 'group' | 'remove' | 'add'
+        field: string
+        regex: RegExp
+        title: string
+        text: string
+        position: 'prepend' | 'append'
+    }
+
+    const rules: CompiledEpgRule[] = []
+
+    for (const rule of config?.enable ? (config.rules ?? []) : []) {
+        if (!rule.enabled) continue
+
+        let regex: RegExp
+
+        try {
+            regex = new RegExp(rule.match.pattern)
+        } catch {
+            // Ignore rules whose pattern is not a valid JavaScript expression.
+            continue
+        }
+
+        if (rule.kind === 'group' && !rule.title.trim()) continue
+        if (rule.kind === 'add' && !rule.text.trim()) continue
+
+        rules.push({
+            kind: rule.kind,
+            field: rule.match.field,
+            regex,
+            title: rule.title.trim(),
+            text: rule.text.trim(),
+            position: rule.position ?? 'append',
+        })
+    }
+
+    if (!rules.length) return entries.map(({ start, stop, title }) => ({ start, stop, title }))
+
+    const fieldText = (entry: EpgRawEntry, field: string, title: string) => {
         switch (field) {
             case 'path':
                 return entry.source
             case 'title':
-                return entry.clipTitle
+                return title
             default:
                 return epgBasename(entry.source)
         }
     }
 
-    const rules: { title: string; regex: RegExp; field: string }[] = []
+    // Remove rules strip every pattern match from the title; collapsing
+    // whitespace cleans up the gap a removed tag leaves behind.
+    const removeRules = rules.filter((rule) => rule.kind === 'remove')
 
-    for (const rule of config?.enable ? (config.rules ?? []) : []) {
-        if (!rule.enabled || !rule.title.trim()) continue
+    // Add rules append/prepend their static text when the pattern matches;
+    // every matching rule fires, in list order.
+    const addRules = rules.filter((rule) => rule.kind === 'add')
 
-        try {
-            rules.push({ title: rule.title.trim(), regex: new RegExp(rule.match.pattern), field: rule.match.field })
-        } catch {
-            // Ignore rules whose pattern is not a valid JavaScript expression.
+    const transformed = entries.map((entry) => {
+        let title = entry.title
+
+        for (const rule of removeRules) {
+            title = title.replace(new RegExp(rule.regex.source, 'g'), '')
         }
+
+        title = title.replace(/\s{2,}/g, ' ').trim()
+
+        for (const rule of addRules) {
+            if (rule.regex.test(fieldText(entry, rule.field, title))) {
+                title =
+                    rule.position === 'prepend'
+                        ? `${rule.text} ${title}`.trim()
+                        : `${title} ${rule.text}`.trim()
+            }
+        }
+
+        return { ...entry, title }
+    })
+
+    const groupRules = rules.filter((rule) => rule.kind === 'group')
+
+    if (!groupRules.length) {
+        return transformed.map(({ start, stop, title }) => ({ start, stop, title }))
     }
 
-    if (!rules.length) return entries.map(({ start, stop, title }) => ({ start, stop, title }))
-
-    const matchIndex = (entry: EpgRawEntry) => {
-        for (let i = 0; i < rules.length; i++) {
-            const rule = rules[i]!
-            if (rule.regex.test(fieldText(entry, rule.field))) return i
+    const matchIndex = (entry: (typeof transformed)[number]) => {
+        for (let i = 0; i < groupRules.length; i++) {
+            const rule = groupRules[i]!
+            if (rule.regex.test(fieldText(entry, rule.field, entry.title))) return i
         }
+
         return -1
     }
 
@@ -702,11 +763,11 @@ function groupEpgEntries(entries: EpgRawEntry[]): EpgEntry[] {
 
     const flush = () => {
         if (!group) return
-        out.push({ start: group.start, stop: group.stop, title: rules[group.index]!.title })
+        out.push({ start: group.start, stop: group.stop, title: groupRules[group.index]!.title })
         group = null
     }
 
-    for (const entry of entries) {
+    for (const entry of transformed) {
         const index = matchIndex(entry)
         if (index < 0) {
             flush()
@@ -721,6 +782,27 @@ function groupEpgEntries(entries: EpgRawEntry[]): EpgEntry[] {
     flush()
 
     return out
+}
+
+/** Round programme start and stop times up to the next configured interval,
+ * so a 5 minute interval turns a start of 11:53 into 11:55 and a stop of
+ * 12:58 into 13:00. Applied after grouping, so a merged programme keeps a
+ * single rounded pair, and stop stays at or after start. */
+function roundEpgTimes(entries: EpgEntry[]): EpgEntry[] {
+    const rounding = configStore.playout?.epg_rules?.rounding
+    const minutes = Number(rounding?.minutes)
+
+    if (!rounding?.enable || !Number.isFinite(minutes) || minutes < 1) return entries
+
+    const step = Math.round(minutes) * 60
+
+    const round = (time: EpgEntry['start']) => {
+        const seconds = Math.ceil(time.valueOf() / 1000 / step) * step
+
+        return dayjs(seconds * 1000).tz(configStore.timezone)
+    }
+
+    return entries.map((entry) => ({ ...entry, start: round(entry.start), stop: round(entry.stop) }))
 }
 
 /** Export the loaded schedule as an EPG file: XMLTV is the standard
@@ -756,7 +838,7 @@ function downloadEpg(format: 'xml' | 'txt') {
 
     if (!entries.length) return
 
-    const grouped = groupEpgEntries(entries)
+    const grouped = roundEpgTimes(groupEpgEntries(entries))
 
     const baseName = rundown
         ? `epg_rundown_${dayjs().tz(configStore.timezone).format('YYYY-MM-DD_HH-mm')}`
@@ -842,13 +924,25 @@ async function deletePlaylist(del: boolean) {
     }
 }
 </script>
+<!--
+    Replace ONLY the <template> of your page with this one.
+    Keep your existing <script setup> untouched (no new variables are needed).
+    Requires in your main css:  @custom-variant short (@media (max-height: 520px));
+-->
 <template>
-    <div class="flex flex-col h-[calc(100vh-52px)]">
+    <!--
+        Normal screens: fixed viewport-height layout (dvh = ignores mobile browser bars).
+        Short screens (landscape phones): the page grows and scrolls, so nothing gets clipped.
+    -->
+    <div
+        class="flex flex-col h-[calc(100dvh-52px)] short:h-auto short:min-h-[calc(100dvh-52px)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+    >
         <PlayerControl />
         <div class="flex justify-between p-1 shrink-0">
             <div class="h-8 flex">
+                <!-- media drawer toggle: now available on every width -->
                 <button
-                    v-if="['playlist', 'rundown'].includes(configStore.playout.processing.mode) && width > 739"
+                    v-if="['playlist', 'rundown'].includes(configStore.playout.processing.mode)"
                     class="btn btn-sm"
                     :class="showMediaDrawer ? 'btn-primary' : 'btn-ghost'"
                     :title="t('player.mediaBrowser')"
@@ -888,11 +982,17 @@ async function deletePlaylist(del: boolean) {
                 />
             </div>
         </div>
-        <div class="p-1 min-h-65 flex-1">
+
+        <!--
+            Table area. On short screens it gets a definite height (almost a full screen)
+            so you scroll down to it and then it fills the view.
+        -->
+        <div class="p-1 min-h-65 flex-1 short:flex-none short:h-[calc(100dvh-6rem)]">
             <Splitpanes
                 v-if="['playlist', 'rundown'].includes(configStore.playout.processing.mode)"
                 class="border border-base-content/30 rounded-sm shadow"
             >
+                <!-- desktop / tablet: drawer is a resizable pane -->
                 <Pane
                     v-if="width > 739 && showMediaDrawer"
                     class="relative h-full bg-base-300! rounded-s"
@@ -920,20 +1020,31 @@ async function deletePlaylist(del: boolean) {
             </div>
         </div>
 
+        <!-- phone: drawer is an overlay with a tap-to-close backdrop (below the 52px navbar) -->
+        <template v-if="width <= 739 && showMediaDrawer && ['playlist', 'rundown'].includes(configStore.playout.processing.mode)">
+            <div class="fixed inset-0 top-13 z-20 bg-black/40" @click="toggleMediaDrawer" />
+            <div
+                class="fixed top-13 bottom-0 left-0 z-30 w-[min(22rem,75vw)] pl-[env(safe-area-inset-left)] bg-base-300 shadow-xl border-r border-base-content/20"
+            >
+                <MediaBrowser :preview="previewBrowserFile" closable @close="toggleMediaDrawer" />
+            </div>
+        </template>
+
+        <!-- ───────────── Rundown toolbar ───────────── -->
         <div
             v-if="configStore.playout.processing.mode === 'rundown'"
-            class="h-16 flex items-center justify-between gap-2 p-3"
+            class="min-h-16 short:min-h-12 flex flex-wrap items-center justify-between gap-2 p-3 short:p-1.5"
         >
-            <div class="flex items-center gap-2 min-w-0">
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
                 <input
                     v-model="rundownSearch"
                     type="search"
-                    class="input input-sm w-44 @md:w-64"
+                    class="input input-sm w-36 sm:w-44 @md:w-64"
                     :placeholder="t('player.search')"
                 />
                 <select
                     :value="rundownColorFilter"
-                    class="select select-sm w-36"
+                    class="select select-sm w-32 sm:w-36"
                     @change="rundownColorFilter = selectValue($event)"
                 >
                     <option value="">{{ t('player.noColorFilter') }}</option>
@@ -1014,87 +1125,98 @@ async function deletePlaylist(del: boolean) {
             </div>
         </div>
 
-        <div v-if="configStore.playout.processing.mode === 'playlist'" class="h-16 join flex justify-end p-3">
-            <button class="btn btn-sm btn-primary join-item" :title="t('player.copy')" @click="showCopyModal = true">
-                <i class="bi-files" />
-            </button>
-            <button
-                v-if="!configStore.playout.playlist.infinit"
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.loop')"
-                @click="loopClips()"
-            >
-                <i class="bi-view-stacked" />
-            </button>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.remote')"
-                @click="showSourceModal = true"
-            >
-                <i class="bi-file-earmark-plus" />
-            </button>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.import')"
-                @click="showImportModal = true"
-            >
-                <i class="bi-file-text" />
-            </button>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.generate')"
-                @click="(mediaStore.getTree('', true), (showPlaylistGenerator = true))"
-            >
-                <i class="bi-sort-down-alt" />
-            </button>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.reset')"
-                @click=";((playlistStore.playlist.length = 0), playlistTable.getPlaylist())"
-            >
-                <i class="bi-arrow-counterclockwise" />
-            </button>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.save')"
-                @click=";((targetDate = listDate), savePlaylist(true))"
-            >
-                <i class="bi-download" />
-            </button>
-            <div class="dropdown dropdown-top dropdown-end">
-                <button tabindex="0" class="btn btn-sm btn-primary join-item" :title="t('player.epg')">
-                    <i class="bi-calendar-week" />
-                </button>
-                <ul
-                    tabindex="0"
-                    class="dropdown-content menu z-10 w-36 bg-base-100 rounded-box border border-base-content/20 p-2 shadow"
+        <!-- ───────────── Playlist toolbar ───────────── -->
+        <div
+            v-if="configStore.playout.processing.mode === 'playlist'"
+            class="min-h-16 short:min-h-12 flex justify-end p-3 short:p-1.5"
+        >
+            <div class="join flex flex-wrap justify-end gap-y-1">
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.copy')"
+                    @click="showCopyModal = true"
                 >
-                    <li>
-                        <button @click="downloadEpg('xml')">XMLTV</button>
-                    </li>
-                    <li>
-                        <button @click="downloadEpg('txt')">TXT</button>
-                    </li>
-                </ul>
+                    <i class="bi-files" />
+                </button>
+                <button
+                    v-if="!configStore.playout.playlist.infinit"
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.loop')"
+                    @click="loopClips()"
+                >
+                    <i class="bi-view-stacked" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.remote')"
+                    @click="showSourceModal = true"
+                >
+                    <i class="bi-file-earmark-plus" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.import')"
+                    @click="showImportModal = true"
+                >
+                    <i class="bi-file-text" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.generate')"
+                    @click="(mediaStore.getTree('', true), (showPlaylistGenerator = true))"
+                >
+                    <i class="bi-sort-down-alt" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.reset')"
+                    @click=";((playlistStore.playlist.length = 0), playlistTable.getPlaylist())"
+                >
+                    <i class="bi-arrow-counterclockwise" />
+                </button>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.save')"
+                    @click=";((targetDate = listDate), savePlaylist(true))"
+                >
+                    <i class="bi-download" />
+                </button>
+                <div class="dropdown dropdown-top dropdown-end">
+                    <button tabindex="0" class="btn btn-sm btn-primary join-item" :title="t('player.epg')">
+                        <i class="bi-calendar-week" />
+                    </button>
+                    <ul
+                        tabindex="0"
+                        class="dropdown-content menu z-10 w-36 bg-base-100 rounded-box border border-base-content/20 p-2 shadow"
+                    >
+                        <li>
+                            <button @click="downloadEpg('xml')">XMLTV</button>
+                        </li>
+                        <li>
+                            <button @click="downloadEpg('txt')">TXT</button>
+                        </li>
+                    </ul>
+                </div>
+                <button
+                    class="btn btn-sm btn-primary join-item"
+                    :title="t('player.deletePlaylist')"
+                    @click="showDeleteModal = true"
+                >
+                    <i class="bi-trash" />
+                </button>
             </div>
-            <button
-                class="btn btn-sm btn-primary join-item"
-                :title="t('player.deletePlaylist')"
-                @click="showDeleteModal = true"
-            >
-                <i class="bi-trash" />
-            </button>
         </div>
 
+        <!-- ───────────── Preview modal: 16:9 box limited by BOTH width and height ───────────── -->
         <GenericModal
             :show="showPreviewModal"
             :title="`${t('media.preview')}: ${previewName}`"
             :hide-buttons="true"
             :modal-action="closePlayer"
         >
-            <div class="w-5xl max-w-full aspect-video">
+            <div class="w-[min(64rem,100%,calc((100dvh-8rem)*16/9))] aspect-video">
                 <VideoPlayer v-if="isVideo && previewSource" :src="previewSource.src" :type="previewSource.type" />
-                <img v-else :src="previewUrl" class="img-fluid" :alt="previewName" />
+                <img v-else :src="previewUrl" class="w-full h-full object-contain" :alt="previewName" />
             </div>
         </GenericModal>
 
@@ -1116,29 +1238,33 @@ async function deletePlaylist(del: boolean) {
             />
         </GenericModal>
 
+        <!-- ───────────── Source modal: scrolls inside itself, 2 columns in landscape ───────────── -->
         <GenericModal
             :show="showSourceModal"
             :title="t('player.addEdit')"
             :modal-action="processSource"
             :confirm-disabled="inspectingSource || !graphicsValid || !trimValid || (splitCount > 0 && hasGraphics)"
         >
-            <div class="w-full md:w-[min(72rem,90vw)]">
+            <div
+                class="w-[min(72rem,calc(100dvw-4.5rem))] pe-1"
+            >
                 <div v-if="inspectingSource" role="status" class="flex justify-center py-2">
                     <span class="loading loading-spinner loading-sm" :aria-label="t('fileBrowser.loading')" />
                 </div>
-                <fieldset :disabled="inspectingSource" class="space-y-4">
-                    <!-- ── Trim Preview: full-width hero at the top ── -->
-                    <TrimPreview
-                        v-if="newSource.source"
-                        v-model:in="newSource.in"
-                        v-model:out="newSource.out"
-                        :src="newSource.source"
-                        :duration="newSource.duration"
-                        @validity="trimValid = $event"
-                    />
+                <fieldset :disabled="inspectingSource" class="space-y-4 short:space-y-2">
+                    <!-- Trim preview: full width normally, narrower on short screens so it does not eat the height -->
+                    <div class="short:max-w-xs short:mx-auto">
+                        <TrimPreview
+                            v-if="newSource.source"
+                            v-model:in="newSource.in"
+                            v-model:out="newSource.out"
+                            :src="newSource.source"
+                            :duration="newSource.duration"
+                            @validity="trimValid = $event"
+                        />
+                    </div>
 
-                    <!-- ── Compact metadata fields below ── -->
-                    <div class="grid gap-4 md:grid-cols-2">
+                    <div class="grid gap-4 md:grid-cols-2 landscape:grid-cols-2">
                         <div class="space-y-2">
                             <fieldset class="fieldset">
                                 <legend class="fieldset-legend">{{ t('player.file') }}</legend>
@@ -1165,7 +1291,7 @@ async function deletePlaylist(del: boolean) {
                                 <input
                                     v-model="newSource.title"
                                     type="text"
-                                    name="source"
+                                    name="title"
                                     class="input input-sm w-full"
                                 />
                             </fieldset>
@@ -1218,7 +1344,7 @@ async function deletePlaylist(del: boolean) {
                                 </label>
                             </fieldset>
 
-                            <!-- ── Rundown-only operator fields ── -->
+                            <!-- Rundown-only operator fields -->
                             <template v-if="configStore.playout.processing.mode === 'rundown'">
                                 <fieldset class="fieldset">
                                     <legend class="fieldset-legend">{{ t('player.customFilter') }}</legend>
@@ -1285,7 +1411,7 @@ async function deletePlaylist(del: boolean) {
                         </div>
                     </div>
 
-                    <!-- ── Graphics editor (playlist mode only) ── -->
+                    <!-- Graphics editor (playlist mode only) -->
                     <fieldset
                         v-if="configStore.playout.processing.mode !== 'rundown'"
                         :disabled="splitCount > 0"

@@ -167,7 +167,7 @@ async function generatePlaylist() {
 <template>
     <div class="z-50 fixed inset-0 flex justify-center bg-black/30 overflow-auto py-5">
         <div
-            class="relative flex flex-col bg-base-100 w-200 min-w-75 max-w-[90vw] h-170 my-auto rounded-md p-5 shadow-xl"
+            class="relative flex flex-col bg-base-100 w-200 min-w-75 max-w-[min(90vw,calc(100dvw-1rem))] h-170 max-h-[calc(100dvh-2.5rem)] overflow-y-auto overscroll-contain my-auto rounded-md p-5 shadow-xl"
         >
             <div class="font-bold text-lg">{{ t('player.generateProgram') }}</div>
 

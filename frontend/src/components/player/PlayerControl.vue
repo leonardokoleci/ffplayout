@@ -611,13 +611,22 @@ function runControl(button: PlayerControlButton) {
     }
 }
 </script>
+<!--
+    Replace ONLY the <template> of PlayerControl with this one.
+    Keep your existing <script setup> untouched.
+    Requires in your main css:  @custom-variant short (@media (max-height: 520px));
+
+    Short screens (landscape phone) layout, ONE row:
+        [ video ] [ clocks + clip info ] [ volume ] [ buttons ]
+-->
 <template>
     <div class="w-full">
         <div
-            class="grid grid-cols-[80px_auto] md:grid-cols-[auto_80px_360px] lg:grid-cols-[auto_80px_510px] xl:grid-cols-[512px_auto_80px_450px]"
+            class="grid grid-cols-[80px_auto] md:grid-cols-[auto_80px_360px] lg:grid-cols-[auto_80px_510px] xl:grid-cols-[512px_auto_80px_450px] short:grid-cols-[minmax(10rem,min(26%,16rem))_minmax(0,1fr)_4.5rem_minmax(9rem,13rem)]"
         >
-            <div class="order-1 col-span-2 md:col-span-1 p-1">
-                <div class="bg-base-100 w-full h-full rounded-sm shadow-sm flex items-center p-2">
+            <!-- Video preview -->
+            <div class="order-1 col-span-2 md:col-span-1 short:col-span-1 short:order-1 p-1">
+                <div class="bg-base-100 w-full h-full rounded-sm shadow-sm flex items-center p-2 short:p-1">
                     <div class="w-full aspect-video">
                         <MoqPlayer
                             v-if="useMoqPreview"
@@ -641,13 +650,14 @@ function runControl(button: PlayerControlButton) {
                 </div>
             </div>
 
+            <!-- Clocks + clip info -->
             <div
-                class="order-2 md:order-4 xl:order-2 col-span-2 md:col-span-3 xl:col-span-1 bg-base-200 h-full grid grid-cols-1 xs:grid-cols-2"
+                class="order-2 md:order-4 xl:order-2 short:order-2 col-span-2 md:col-span-3 xl:col-span-1 short:col-span-1 bg-base-200 h-full grid grid-cols-1 xs:grid-cols-2"
             >
                 <div class="col-span-1 p-1">
                     <div
                         ref="timeDiv"
-                        class="w-full h-full bg-base-100 rounded-sm font-['DigitalNumbers'] p-6 tracking-tighter flex justify-center items-center shadow"
+                        class="w-full h-full bg-base-100 rounded-sm font-['DigitalNumbers'] p-6 short:p-2 tracking-tighter flex justify-center items-center shadow"
                         :style="{ 'font-size': `${width / 6}px` }"
                     >
                         {{ timeStr }}
@@ -656,7 +666,7 @@ function runControl(button: PlayerControlButton) {
 
                 <div class="col-span-1 p-1 min-h-[50%]">
                     <div
-                        class="w-full h-full bg-base-100 rounded-sm font-['DigitalNumbers'] p-6 text-3xl md:text-2xl 2xl:text-5xl 3xl:text-7xl tracking-tighter flex justify-center items-center shadow"
+                        class="w-full h-full bg-base-100 rounded-sm font-['DigitalNumbers'] p-6 short:p-2 text-3xl md:text-2xl 2xl:text-5xl 3xl:text-7xl tracking-tighter flex justify-center items-center shadow"
                         :style="{ 'font-size': `${width / 6}px` }"
                     >
                         {{ display.remaining == null ? '—' : secToHMS(display.remaining) }}
@@ -664,18 +674,20 @@ function runControl(button: PlayerControlButton) {
                 </div>
 
                 <div class="col-span-1 xs:col-span-2 p-1">
-                    <div class="w-full h-full bg-base-100 rounded-sm flex items-center px-3 py-2 xl:py-1 shadow">
+                    <div
+                        class="w-full h-full bg-base-100 rounded-sm flex items-center px-3 py-2 short:py-1 xl:py-1 shadow"
+                    >
                         <div class="w-full h-full flex flex-col content-center">
                             <div
                                 v-if="playlistStore.ingestRuns"
-                                class="flex-1 font-bold truncate content-center leading-5"
+                                class="flex-1 font-bold truncate content-center leading-5 short:text-sm"
                                 :title="activeIngestLabel"
                             >
                                 {{ activeIngestLabel }}
                             </div>
                             <div
                                 v-else
-                                class="flex-1 font-bold text truncate content-center leading-5"
+                                class="flex-1 font-bold text truncate content-center leading-5 short:text-sm"
                                 :class="{
                                     'text-base-content/60': shownClip.ad,
                                 }"
@@ -683,7 +695,9 @@ function runControl(button: PlayerControlButton) {
                             >
                                 {{ shownClip.title || filename(shownClip.source) || t('control.noClip') }}
                             </div>
-                            <div class="flex-1 content-center leading-5 text-sm md:text-base">
+                            <div
+                                class="flex-1 content-center leading-5 short:leading-4 text-sm md:text-base short:text-xs"
+                            >
                                 <strong> {{ t('player.duration') }}: </strong>
                                 {{ display.clip ? secToHMS(display.clip.duration) : '—' }} |
                                 <strong> {{ t('player.in') }}: </strong>
@@ -696,7 +710,9 @@ function runControl(button: PlayerControlButton) {
                                     {{ secToHMS(playlistStore.shift) }}
                                 </template>
                             </div>
-                            <div class="flex-1 content-center leading-5 text-sm md:text-base">
+                            <div
+                                class="flex-1 content-center leading-5 short:leading-4 text-sm md:text-base short:text-xs"
+                            >
                                 <strong> {{ t('player.total') }}: </strong>
                                 {{ secToHMS(totalSec) }}
                             </div>
@@ -712,9 +728,10 @@ function runControl(button: PlayerControlButton) {
                 </div>
             </div>
 
-            <div class="order-3 md:order-2 xl:order-3 p-1">
-                <div class="bg-base-100 h-full min-h-24 rounded-sm shadow flex flex-col items-center p-2 gap-2">
-                    <div class="flex flex-1 min-h-20 items-stretch justify-center gap-3 w-full">
+            <!-- Volume + level meter -->
+            <div class="order-3 md:order-2 xl:order-3 short:order-3 p-1">
+                <div class="bg-base-100 h-full min-h-24 rounded-sm shadow flex flex-col items-center p-2 short:p-1 gap-2 short:gap-1">
+                    <div class="flex flex-1 min-h-20 items-stretch justify-center gap-3 short:gap-2 w-full">
                         <div
                             class="relative min-h-20 w-3.5 shrink-0 border border-base-content/30 rounded-full overflow-hidden"
                         >
@@ -757,8 +774,9 @@ function runControl(button: PlayerControlButton) {
                 </div>
             </div>
 
-            <div class="order-3 xl:order-4 p-1">
-                <div class="bg-base-100 h-full flex flex-col justify-center rounded-sm shadow">
+            <!-- Transport buttons + lock + live inputs -->
+            <div class="order-3 xl:order-4 short:order-4 p-1">
+                <div class="bg-base-100 h-full short:min-h-36 flex flex-col justify-center rounded-sm shadow">
                     <div class="w-full flex-1 min-h-0 grid grid-cols-3">
                         <div
                             v-for="(column, columnIndex) in playerControlColumns"
@@ -768,7 +786,7 @@ function runControl(button: PlayerControlButton) {
                             <div
                                 v-for="button in column"
                                 :key="button.command"
-                                class="w-full h-1/2 p-2"
+                                class="w-full h-1/2 p-2 short:p-1"
                                 :title="
                                     !controlsUnlocked
                                         ? t('control.controlsLocked')
@@ -782,7 +800,7 @@ function runControl(button: PlayerControlButton) {
                                     :disabled="
                                         !controlsUnlocked || (button.target === 'playout' && playlistStore.ingestRuns)
                                     "
-                                    class="btn btn-primary h-full w-full"
+                                    class="btn btn-primary h-full w-full short:min-h-11 short:px-0"
                                     :class="[
                                         button.class,
                                         button.showRunning &&
@@ -794,6 +812,7 @@ function runControl(button: PlayerControlButton) {
                                     <i
                                         :class="[
                                             button.icon,
+                                            'short:text-4xl',
                                             (!controlsUnlocked ||
                                                 (button.target === 'playout' && playlistStore.ingestRuns)) &&
                                                 'opacity-40',
@@ -803,8 +822,11 @@ function runControl(button: PlayerControlButton) {
                             </div>
                         </div>
                     </div>
-                    <div class="w-full px-2 pb-2" :title="!controlsUnlocked ? t('control.controlsLocked') : undefined">
-                        <div class="flex items-center gap-2">
+                    <div
+                        class="w-full px-2 pb-2 shrink-0 short:px-1 short:pb-1"
+                        :title="!controlsUnlocked ? t('control.controlsLocked') : undefined"
+                    >
+                        <div class="flex items-center gap-2 short:gap-1">
                             <button
                                 type="button"
                                 class="btn btn-ghost btn-xs shrink-0 flex items-center justify-center px-1 text-base"
@@ -820,7 +842,7 @@ function runControl(button: PlayerControlButton) {
                                     aria-hidden="true"
                                 />
                             </button>
-                            <div v-if="liveInputs.length" class="flex flex-wrap gap-2 min-w-0">
+                            <div v-if="liveInputs.length" class="flex flex-wrap gap-2 short:gap-1 min-w-0">
                                 <button
                                     v-for="input in liveInputs"
                                     :key="input.id"

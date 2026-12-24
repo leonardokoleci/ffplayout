@@ -3,6 +3,9 @@
 @import 'tailwindcss';
 @plugin "daisyui";
 
+/* Short screens (landscape phones): used by the player page layout. */
+@custom-variant short (@media (max-height: 520px));
+
 @plugin "daisyui/theme" {
     name: 'ffp-light';
     default: false;

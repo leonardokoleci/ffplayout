@@ -9,6 +9,9 @@ import { refreshMoqTicketOnDisconnect } from '@/composables/moqTicketRefresh'
 import { resumeMoqAudio } from '@/composables/moqAudioResume'
 import { synchronizeMoqAudioLevel } from '@/composables/moqAudioLevelSync'
 import { moqRelayUrl, type MoqBootstrap } from '@/composables/moqConnection'
+import { readPreviewState, savePreviewState } from '@/composables/previewPersist'
+import { previewStateLog } from '@/composables/previewDebug'
+import PreviewShell from '@/components/utils/PreviewShell.vue'
 
 const props = withDefaults(defineProps<{ channel: number; publicAccess?: boolean; audioMeter?: boolean }>(), {
     publicAccess: false,
@@ -37,6 +40,9 @@ const connectionMessage = computed(() =>
 )
 const measurements = shallowRef<ReturnType<typeof moqDiagnostics>>()
 const report = ref('')
+const shellPaused = ref(true)
+const shellMuted = ref(false)
+const shellVolume = ref(1)
 let player: MoqWatch | undefined
 let disposed = false
 let unavailableReported = false
@@ -45,6 +51,11 @@ let startupTimer: ReturnType<typeof setTimeout> | undefined
 let latencyTimer: ReturnType<typeof setInterval> | undefined
 let latencyBaseMs = 0
 let latencyEma: number | undefined
+// The element forces its volume signal to 0 while muted, so the last audible
+// value has to be tracked here to keep persisting it.
+let lastVolume: number | null = null
+// A volume-bar drag made while muted, before the element discards it.
+let mutedDragVolume: number | null = null
 
 function reportUnavailable(reason: unknown) {
     if (disposed || unavailableReported) return
@@ -55,16 +66,6 @@ function reportUnavailable(reason: unknown) {
     }
     emit('latency', 0)
     emit('unavailable', reason instanceof Error ? reason.message : String(reason))
-}
-
-// Browsers block unmuted autoplay: start playing silently and unmute on the
-// first interaction anywhere on the page.
-function unmuteOnGesture() {
-    window.removeEventListener('pointerdown', unmuteOnGesture)
-    window.removeEventListener('keydown', unmuteOnGesture)
-    if (!disposed && player) {
-        player.muted = false
-    }
 }
 
 async function loadConfig(signal?: AbortSignal): Promise<MoqBootstrap> {
@@ -103,37 +104,44 @@ onMounted(async () => {
     try {
         const config = await loadConfig()
         if (disposed) return
-        await Promise.all([import('@moq/watch/element'), import('@moq/watch/ui')])
+        await import('@moq/watch/element')
         if (disposed || !host.value) return
-        const ui = document.createElement('moq-watch-ui')
-        // The library renders this button inside its shadow root without a CSS part.
-        const buttonStyle = document.createElement('style')
-        buttonStyle.textContent = `
-            .watch-ui__offline-indicator { display: none !important; }
-            .center-play {
-                width: 3.5rem;
-                height: 3.5rem;
-                background: #313131;
-            }
-            .center-play svg { width: 1.5rem; height: 1.5rem; }
-            .center-play:hover {
-                background: #414141;
-                box-shadow: 0 0.5rem 2rem #0008;
-            }
-        `
-        ui.shadowRoot?.append(buttonStyle)
         player = document.createElement('moq-watch')
         const canvas = document.createElement('canvas')
         canvas.addEventListener('click', () => {
             if (player) player.paused = !player.paused
         })
         player.append(canvas)
-        ui.append(player)
-        host.value.append(ui)
-        player.paused = false
-        player.muted = true
-        window.addEventListener('pointerdown', unmuteOnGesture)
-        window.addEventListener('keydown', unmuteOnGesture)
+        host.value.append(player)
+        // Restoring inside the element's own scheduler: the constructor's
+        // deferred mute effect would otherwise run after a synchronous restore
+        // and reset the volume to its internal default. A no-dependency effect
+        // runs exactly once, after the constructor's effects, so it wins.
+        const element = player
+        element.signals.run(() => {
+            const stored = readPreviewState()
+            // The element equates volume 0 with muted, so a stored zero carries
+            // no information and would only re-trigger that coupling.
+            const storedVolume = stored.volume !== null && stored.volume > 0 ? stored.volume : null
+            lastVolume = storedVolume
+            if (storedVolume !== null) element.volume = storedVolume
+            element.paused = stored.paused === true
+            // Restored after volume so the element captures it as its pre-mute value.
+            if (stored.muted !== null) element.muted = stored.muted
+            shellPaused.value = stored.paused === true
+            shellMuted.value = stored.muted ?? false
+            shellVolume.value = storedVolume ?? element.volume
+            if (import.meta.env.DEV) {
+                previewStateLog('moq-restore', {
+                    stored,
+                    appliedVolume: storedVolume,
+                    appliedMuted: stored.muted,
+                    appliedPaused: stored.paused === true,
+                    elementVolume: element.controls.volume.peek(),
+                    elementMuted: element.controls.muted.peek(),
+                })
+            }
+        })
         player.buffer = 100 as MoqWatch['buffer']
         player.signals.run((effect) => {
             const state = effect.get(player!.connection.status)
@@ -144,6 +152,49 @@ onMounted(async () => {
                 startupTimer = undefined
             }
             connectionState.value = state !== 'connected' ? 'connecting' : broadcast === 'offline' ? 'waiting' : ''
+        })
+        player.signals.run((effect) => {
+            const paused = effect.get(player!.controls.paused)
+            if (disposed) return
+            shellPaused.value = paused
+            if (import.meta.env.DEV) previewStateLog('moq-playback-change', { paused })
+            savePreviewState({ paused })
+        })
+        player.signals.run((effect) => {
+            const volume = effect.get(player!.controls.volume)
+            const muted = effect.get(player!.controls.muted)
+            if (disposed) return
+            // The element forces its volume signal to 0 while muted, and when
+            // unmuted it snaps the volume back to its internal pre-mute value,
+            // discarding a volume-bar drag made while muted. Persist the last
+            // audible value instead, and re-apply such a discarded drag.
+            shellMuted.value = muted
+            if (muted) {
+                if (volume > 0) mutedDragVolume = volume
+                shellVolume.value = lastVolume ?? volume
+                if (import.meta.env.DEV) {
+                    previewStateLog('moq-volumechange-muted', { elementVolume: volume, savedVolume: lastVolume })
+                }
+                savePreviewState({ volume: lastVolume, muted: true })
+                return
+            }
+            shellVolume.value = volume
+            if (mutedDragVolume !== null) {
+                const dragged = mutedDragVolume
+                mutedDragVolume = null
+                if (volume !== dragged) {
+                    if (import.meta.env.DEV) {
+                        previewStateLog('moq-drag-correction', { dragged, snappedBackTo: volume })
+                    }
+                    player!.controls.volume.set(dragged)
+                    return
+                }
+            }
+            if (volume > 0) lastVolume = volume
+            if (import.meta.env.DEV) {
+                previewStateLog('moq-volumechange', { savedVolume: volume, savedMuted: muted, lastVolume })
+            }
+            savePreviewState({ volume, muted: false })
         })
         startupTimer = setTimeout(() => {
             if (!disposed && !connected) reportUnavailable('MoQ connection timeout')
@@ -211,8 +262,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
     disposed = true
-    window.removeEventListener('pointerdown', unmuteOnGesture)
-    window.removeEventListener('keydown', unmuteOnGesture)
     if (startupTimer) {
         clearTimeout(startupTimer)
         startupTimer = undefined
@@ -231,6 +280,21 @@ onBeforeUnmount(() => {
     host.value?.replaceChildren()
 })
 
+function togglePause() {
+    if (player) player.paused = !player.paused
+}
+
+function toggleMute() {
+    if (player) player.muted = !shellMuted.value
+}
+
+function setVolume(volume: number) {
+    if (!player) return
+    shellVolume.value = volume
+    if (volume > 0 && shellMuted.value) player.muted = false
+    player.controls.volume.set(volume)
+}
+
 async function copyDiagnostics() {
     const text = measurements.value?.report() ?? ''
     try {
@@ -241,44 +305,43 @@ async function copyDiagnostics() {
 }
 </script>
 <template>
-    <div class="moq-player relative w-full">
-        <div class="relative">
-            <div ref="host" class="w-full" />
-            <div
-                v-if="connectionMessage"
-                role="status"
-                aria-live="polite"
-                class="absolute inset-0 flex items-center justify-center pointer-events-none p-4 text-center text-sm text-white"
-            >
-                <span class="rounded bg-black/70 px-3 py-2">{{ connectionMessage }}</span>
-            </div>
-        </div>
-        <p v-if="diagnosticsEnabled && status" role="status" class="text-sm mt-1" :class="{ 'text-error': error }">
-            {{ status }}
-        </p>
-        <details v-if="diagnosticsEnabled && measurements" class="text-sm mt-2">
-            <summary class="cursor-pointer">{{ t('config.moqDiagnostics') }}</summary>
-            <pre class="overflow-auto text-xs">{{ JSON.stringify(measurements.snapshot.value, null, 2) }}</pre>
-            <button type="button" class="btn btn-xs" @click="copyDiagnostics">
-                {{ t('config.moqCopyDiagnostics') }}
-            </button>
-            <textarea
-                v-if="report"
-                :value="report"
-                readonly
-                class="textarea w-full"
-                :aria-label="t('config.moqDiagnostics')"
-            />
-        </details>
-    </div>
+    <PreviewShell
+        :paused="shellPaused"
+        :muted="shellMuted"
+        :volume="shellVolume"
+        :message="connectionMessage"
+        :status="status"
+        :status-error="error"
+        :diagnostics="diagnosticsEnabled"
+        @toggle-pause="togglePause"
+        @toggle-mute="toggleMute"
+        @volume="setVolume"
+    >
+        <div ref="host" class="moq-host w-full" />
+        <template #diagnostics>
+            <details v-if="diagnosticsEnabled && measurements" class="mt-2 text-sm">
+                <summary class="cursor-pointer">{{ t('config.moqDiagnostics') }}</summary>
+                <pre class="overflow-auto text-xs">{{ JSON.stringify(measurements.snapshot.value, null, 2) }}</pre>
+                <button type="button" class="btn btn-xs" @click="copyDiagnostics">
+                    {{ t('config.moqCopyDiagnostics') }}
+                </button>
+                <textarea
+                    v-if="report"
+                    :value="report"
+                    readonly
+                    class="textarea w-full"
+                    :aria-label="t('config.moqDiagnostics')"
+                />
+            </details>
+        </template>
+    </PreviewShell>
 </template>
 <style scoped>
-.moq-player :deep(moq-watch-ui),
-.moq-player :deep(moq-watch) {
+.moq-host :deep(moq-watch) {
     display: block;
     width: 100%;
 }
-.moq-player :deep(canvas) {
+.moq-host :deep(canvas) {
     display: block;
     width: 100%;
     aspect-ratio: 16 / 9;

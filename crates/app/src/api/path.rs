@@ -64,11 +64,17 @@ pub fn routes() -> Router<AppState> {
                 .route("/file/{id}/media-info-batch", post(media_info_batch))
                 .route("/file/{id}/create-folder", post(add_dir))
                 .route("/file/{id}/rename", post(move_rename))
+                .route("/file/{id}/copy", post(copy))
+                .route("/file/{id}/transfer", post(start_transfer))
+                .route("/file/{id}/transfer/{job_id}", get(transfer_status))
+                .route("/file/{id}/transfers", get(transfer_status_all))
+                .route("/file/{id}/transfer/{job_id}/cancel", post(cancel_transfer))
                 .route("/file/{id}/remove", post(remove))
                 .route(
                     "/file/{id}/upload",
                     get(upload_status)
                         .put(upload_file)
+                        .delete(upload_abort)
                         .layer(DefaultBodyLimit::max(MAX_UPLOAD_REQUEST_SIZE)),
                 )
                 .route("/file/{id}/import", put(import_playlist))
@@ -99,6 +105,7 @@ pub fn routes() -> Router<AppState> {
                 .route("/rundown/{id}/probe", post(probe_rundown))
                 .route("/rundown/{id}/queue", post(replace_rundown_queue))
                 .route("/rundown/{id}/item", post(add_rundown_item))
+                .route("/rundown/{id}/stop", post(add_rundown_stop))
                 .route(
                     "/rundown/{id}/items",
                     post(add_rundown_items).delete(delete_rundown_items),

@@ -1,4 +1,5 @@
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
@@ -19,10 +20,11 @@ use tokio::{
 use tokio_stream::StreamExt;
 
 use crate::file::{
-    MoveObject, PathObject, VideoFile, norm_abs_path,
+    MoveObject, PathObject, UploadAbortQuery, VideoFile, norm_abs_path,
     upload::{
-        UploadStatus, UploadStatusQuery, finalize_upload, get_or_create_upload, received_ranges,
-        sanitize_upload_filename, validate_chunk, validate_upload_metadata, write_upload_chunk,
+        UploadStatus, UploadStatusQuery, abort_upload, finalize_upload, get_or_create_upload,
+        received_ranges, sanitize_upload_filename, validate_batch_id, validate_chunk,
+        validate_upload_metadata, write_upload_chunk,
     },
     watcher::watch,
 };
@@ -88,7 +90,9 @@ impl LocalStorage {
         let term = path_obj.search.trim();
 
         if !term.is_empty() {
-            return self.search(term, &path_obj.source).await;
+            return self
+                .search(term, &path_obj.source, path_obj.all_files)
+                .await;
         }
 
         let (path, parent, path_component) =
@@ -169,16 +173,18 @@ impl LocalStorage {
                         .to_string_lossy()
                         .to_string(),
                 );
-            } else if f_meta.is_file()
-                && !path_obj.folders_only
-                && let Some(ext) = file_extension(&child.path())
-                && self
-                    .extensions
-                    .read()
-                    .await
-                    .contains(&ext.to_string().to_lowercase())
-            {
-                files.push(child.path());
+            } else if f_meta.is_file() && !path_obj.folders_only {
+                let ext = file_extension(&child.path()).map(str::to_lowercase);
+
+                if path_obj.all_files
+                    || self
+                        .extensions
+                        .read()
+                        .await
+                        .contains(&ext.unwrap_or_default())
+                {
+                    files.push(child.path());
+                }
             }
         }
 
@@ -236,7 +242,12 @@ impl LocalStorage {
     /// relative, absolute paths outside use forward slashes. Durations are
     /// not probed, so a broad search stays fast; the frontend fills them in
     /// when a result is dropped into a playlist.
-    pub async fn search(&self, term: &str, source: &str) -> Result<PathObject, ServiceError> {
+    pub async fn search(
+        &self,
+        term: &str,
+        source: &str,
+        all_files: bool,
+    ) -> Result<PathObject, ServiceError> {
         // Matching is case-insensitive and ignores surrounding whitespace,
         // regardless of who calls the search.
         let term = term.trim().to_lowercase();
@@ -298,13 +309,21 @@ impl LocalStorage {
                 .is_ok_and(|file_type| file_type.is_dir())
             {
                 folders.push(search_source);
-            } else if let Some(ext) = file_extension(&entry_path)
-                && self.extensions.read().await.contains(&ext.to_lowercase())
-            {
-                files.push(VideoFile {
-                    name: search_source,
-                    duration: 0.0,
-                });
+            } else {
+                let ext = file_extension(&entry_path).map(str::to_lowercase);
+
+                if all_files
+                    || self
+                        .extensions
+                        .read()
+                        .await
+                        .contains(&ext.unwrap_or_default())
+                {
+                    files.push(VideoFile {
+                        name: search_source,
+                        duration: 0.0,
+                    });
+                }
             }
         }
 
@@ -369,6 +388,75 @@ impl LocalStorage {
         }
 
         rename_only(&source_path, &target_path).await
+    }
+
+    /// Copy a file or a whole folder to `target`. A target that points to an
+    /// existing folder copies the source *into* that folder, like the rename
+    /// endpoint. Copying a folder into itself or one of its children is
+    /// rejected.
+    pub async fn copy(&self, move_object: &MoveObject) -> Result<MoveObject, ServiceError> {
+        let root = self.root.read().await.clone();
+        let (source_path, _, _) = norm_abs_path(&root, &move_object.source)?;
+        let (mut target_path, _, _) = norm_abs_path(&root, &move_object.target)?;
+
+        if !source_path.exists() {
+            return Err(ServiceError::BadRequest("Source does not exist!".into()));
+        }
+
+        if target_path.is_dir() {
+            target_path = target_path.join(source_path.file_name().unwrap());
+        }
+
+        if source_path == target_path {
+            return Err(ServiceError::BadRequest("Target already exists!".into()));
+        }
+
+        if target_path.exists() {
+            return Err(ServiceError::BadRequest("Target already exists!".into()));
+        }
+
+        if source_path.is_dir() && target_path.starts_with(&source_path) {
+            return Err(ServiceError::BadRequest(
+                "A folder cannot be copied into itself!".into(),
+            ));
+        }
+
+        if !target_path.parent().is_some_and(Path::is_dir) {
+            return Err(ServiceError::BadRequest(
+                "Target folder does not exist!".into(),
+            ));
+        }
+
+        if source_path.is_file() {
+            if let Err(e) = fs::copy(&source_path, &target_path).await {
+                error!("{e}");
+
+                return Err(ServiceError::BadRequest("Error in file copy!".into()));
+            }
+        } else if let Err(e) = copy_dir_all(&source_path, &target_path).await {
+            error!("{e}");
+
+            return Err(ServiceError::BadRequest("Error in folder copy!".into()));
+        }
+
+        info!(
+            "copy: <span class=\"log-addr\">{}</span> to <span class=\"log-addr\">{}</span>",
+            source_path.to_string_lossy(),
+            target_path.to_string_lossy()
+        );
+
+        Ok(MoveObject {
+            source: source_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+            target: target_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        })
     }
 
     pub async fn remove(&self, source_path: &str, recursive: bool) -> Result<(), ServiceError> {
@@ -443,12 +531,27 @@ impl LocalStorage {
         })
     }
 
+    /// Abort a started upload and delete its partial data.
+    pub async fn upload_abort(
+        &self,
+        query: &UploadAbortQuery,
+        user_id: i32,
+    ) -> Result<(), ServiceError> {
+        let file_name = sanitize_upload_filename(&query.file_name)?;
+        validate_batch_id(&query.batch_id)?;
+        let output_file = self.upload_output_file(&query.path, &file_name).await?;
+
+        abort_upload(&output_file, &query.batch_id, user_id).await
+    }
+
+    /// Store one upload chunk. Returns whether this was the final chunk,
+    /// meaning the file is complete and listed in the browser.
     pub async fn upload(
         &self,
         mut data: Multipart,
         path: &Path,
         user_id: i32,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<bool, ServiceError> {
         let mut file_name: Option<String> = None;
         let mut start: Option<u64> = None;
         let mut end: Option<u64> = None;
@@ -484,12 +587,14 @@ impl LocalStorage {
 
         let output_file = self.upload_output_file(path, &file_name).await?;
         let upload = get_or_create_upload(size, &output_file, &batch_id, user_id).await?;
-        if write_upload_chunk(&upload, start, end, &chunk_data).await? {
+        let finalized = write_upload_chunk(&upload, start, end, &chunk_data).await?;
+
+        if finalized {
             finalize_upload(&output_file, &upload).await?;
             info!("Upload complete: {file_name}");
         }
 
-        Ok(())
+        Ok(finalized)
     }
 
     pub async fn watchman(
@@ -638,6 +743,39 @@ async fn copy_and_delete(source: &PathBuf, target: &PathBuf) -> Result<MoveObjec
     }
 }
 
+/// Recursively copy a folder tree. Empty directories and nested trees are
+/// preserved; file copies happen on the blocking pool so large trees do not
+/// stall the executor. Pending folders are tracked on an explicit stack, so
+/// the walk does not need a boxed recursive future.
+async fn copy_dir_all(source: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(target).await?;
+
+    let mut stack = vec![(source.to_path_buf(), target.to_path_buf())];
+
+    while let Some((source_dir, target_dir)) = stack.pop() {
+        let mut entries = fs::read_dir(&source_dir).await?;
+
+        while let Some(entry) = entries.next_entry().await? {
+            let entry_path = entry.path();
+            let entry_target = target_dir.join(entry.file_name());
+
+            if entry.file_type().await?.is_dir() {
+                fs::create_dir_all(&entry_target).await?;
+
+                stack.push((entry_path, entry_target));
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    std::fs::copy(&entry_path, &entry_target).map(|_| ())
+                })
+                .await
+                .map_err(|join_error| io::Error::other(join_error.to_string()))??;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,7 +801,7 @@ mod tests {
             .await
             .unwrap();
 
-        let result = storage.search("season", "shows").await.unwrap();
+        let result = storage.search("season", "shows", false).await.unwrap();
 
         assert_eq!(
             result.folders,
@@ -677,7 +815,7 @@ mod tests {
 
         // The match is case-insensitive and results are absolute
         // forward-slash browse sources.
-        let result = storage.search("CLIP", "").await.unwrap();
+        let result = storage.search("CLIP", "", false).await.unwrap();
 
         assert_eq!(
             result.files.map(|files| files
@@ -692,12 +830,30 @@ mod tests {
         );
 
         // Files without a browsable extension are not results.
-        let result = storage.search("ignored", "").await.unwrap();
+        let result = storage.search("ignored", "", false).await.unwrap();
 
         assert!(result.files.unwrap().is_empty());
 
+        // With all_files the extension filter is bypassed.
+        let result = storage.search("ignored", "", true).await.unwrap();
+
+        assert_eq!(
+            result.files.map(|files| files
+                .iter()
+                .map(|file| file.name.clone())
+                .collect::<Vec<_>>()),
+            Some(vec![
+                base.join("shows/season-01/ignored.txt")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ])
+        );
+
         // An empty result set keeps the shape of a folder listing.
-        let result = storage.search("does-not-exist", "shows").await.unwrap();
+        let result = storage
+            .search("does-not-exist", "shows", false)
+            .await
+            .unwrap();
 
         assert!(result.folders.unwrap().is_empty());
         assert!(result.files.unwrap().is_empty());
@@ -725,6 +881,74 @@ mod tests {
 
         assert!(!base.join("old-name").exists());
         assert!(base.join("new-name").is_dir());
+        fs::remove_dir_all(base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn copies_files_and_folder_trees() {
+        let base = std::env::temp_dir().join(format!(
+            "ffplayout-storage-copy-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let storage = LocalStorage::new(base.clone(), Vec::new()).await.unwrap();
+        fs::create_dir_all(base.join("shows/season-01"))
+            .await
+            .unwrap();
+        fs::create_dir_all(base.join("backup")).await.unwrap();
+        fs::write(base.join("shows/clip.mp4"), b"a").await.unwrap();
+        fs::write(base.join("shows/season-01/inside.mp4"), b"b")
+            .await
+            .unwrap();
+
+        storage
+            .copy(&MoveObject {
+                source: "shows/clip.mp4".to_string(),
+                target: "backup/clip.mp4".to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(base.join("backup/clip.mp4")).await.unwrap(), b"a");
+        assert!(base.join("shows/clip.mp4").exists());
+
+        // Copying into an existing folder places the source inside it.
+        storage
+            .copy(&MoveObject {
+                source: "shows".to_string(),
+                target: "backup".to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs::read(base.join("backup/shows/season-01/inside.mp4"))
+                .await
+                .unwrap(),
+            b"b"
+        );
+        assert!(base.join("backup/shows/clip.mp4").exists());
+
+        // An existing target file is rejected instead of overwritten.
+        let conflict = storage
+            .copy(&MoveObject {
+                source: "shows/clip.mp4".to_string(),
+                target: "backup/clip.mp4".to_string(),
+            })
+            .await;
+
+        assert!(matches!(conflict, Err(ServiceError::BadRequest(_))));
+
+        // A folder cannot be copied into one of its own children.
+        let into_self = storage
+            .copy(&MoveObject {
+                source: "backup".to_string(),
+                target: "backup/shows".to_string(),
+            })
+            .await;
+
+        assert!(matches!(into_self, Err(ServiceError::BadRequest(_))));
+
         fs::remove_dir_all(base).await.unwrap();
     }
 

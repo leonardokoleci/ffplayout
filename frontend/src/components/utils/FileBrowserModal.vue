@@ -152,7 +152,7 @@ onBeforeUnmount(() => request?.abort())
             @cancel.prevent="emit('close')"
             @click.self="emit('close')"
         >
-            <div class="modal-box w-3xl max-w-[95vw] flex flex-col max-h-[85vh]">
+            <div class="modal-box w-3xl max-w-[95vw] flex flex-col max-h-[85vh] overflow-y-auto overscroll-contain">
                 <div class="flex items-center justify-between gap-3">
                     <h2 :id="titleId" class="font-bold text-lg">
                         {{ selectionOptions.title || t('fileBrowser.title') }}
@@ -183,7 +183,7 @@ onBeforeUnmount(() => request?.abort())
                 <p v-if="notice" role="status" class="text-sm text-warning mb-2">{{ t('fileBrowser.fallback') }}</p>
                 <p v-if="error" role="alert" class="text-error text-sm my-2">{{ error }}</p>
                 <div
-                    class="relative overflow-y-auto min-h-60 h-96 border border-base-content/20 rounded-sm"
+                    class="relative overflow-y-auto min-h-60 flex-1 max-h-96 border border-base-content/20 rounded-sm"
                     :aria-busy="loading"
                 >
                     <div

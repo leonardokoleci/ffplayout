@@ -593,131 +593,140 @@ function deletePlaylistItem(index: number) {
             </button>
         </div>
 
-        <div
-            class="shrink-0 grid grid-cols-[85px_auto_85px_85px] 2md:grid-cols-[85px_auto_85px_85px_85px_85px_85px_85px_85px] bg-base-100 border-b border-base-content/30 rounded-tr-lg py-2 text-sm font-bold text-base-content/70"
-        >
-            <div v-if="!configStore.playout.playlist.infinit" class="px-3">
-                {{ t('player.start') }}
-            </div>
-            <div>
-                {{ t('player.file') }}
-            </div>
-            <div class="px-2 text-center">
-                {{ t('player.play') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.duration') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.in') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.out') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.ad') }}
-            </div>
-            <div class="px-2 text-center">
-                {{ t('player.edit') }}
-            </div>
-            <div class="px-2 hidden 2md:block text-center">
-                {{ t('player.delete') }}
-            </div>
-        </div>
-
-        <!-- Native drops and drag-over indicator for row and media drags;
-             the sortable drop event of VirtualList is not used anymore. -->
-        <div
-            id="playlist-container"
-            ref="playlistContainer"
-            class="min-h-0 flex-1"
-            @dragover="onNativeDragOver"
-            @dragleave="onNativeDragLeave"
-            @drop="onNativeDrop"
-        >
-            <VirtualList
-                id="sort-container"
-                ref="sortContainer"
-                v-model="playlistStore.playlist"
-                class="h-full"
-                :data-key="'uid'"
-                :disabled="true"
-                wrap-tag="ul"
-                wrap-class="relative list-none text-sm"
-                :tableMode="false"
-                :animation="100"
-            >
-                <template #header>
-                    <div v-if="playlistStore.playlist.length === 0" class="is-empty relative">
-                        <div class="absolute text-8xl text-base-content/40 text-center w-full mt-10">
-                            <i class="bi-box-arrow-in-down" />
-                        </div>
+        <!--
+            Horizontal scroll wrapper: header and rows scroll together. The
+            wide 2md+ grid needs 8x85px of fixed columns, which does not fit
+            next to an open media drawer on smaller windows.
+        -->
+        <div class="min-h-0 flex-1 overflow-x-auto">
+            <div class="h-full flex flex-col min-w-[350px] 2md:min-w-[780px]">
+                <div
+                    class="shrink-0 grid grid-cols-[85px_minmax(0,1fr)_85px_85px] 2md:grid-cols-[85px_minmax(0,1fr)_85px_85px_85px_85px_85px_85px_85px] bg-base-100 border-b border-base-content/30 rounded-tr-lg py-2 text-sm font-bold text-base-content/70"
+                >
+                    <div v-if="!configStore.playout.playlist.infinit" class="px-3">
+                        {{ t('player.start') }}
                     </div>
-                </template>
-                <template #item="{ item, index }">
-                    <li
-                        :id="item.uid"
-                        :key="item.uid"
-                        draggable="true"
-                        class="grid grid-cols-[85px_auto_85px_85px] 2md:grid-cols-[85px_auto_85px_85px_85px_85px_85px_85px_85px] odd:bg-base-200 border-b border-base-content/20 duration-500 transition-colors py-2 select-none cursor-default"
-                        :class="{
-                            'bg-lime-500/30!': index === activeRowIndex,
-                            'bg-amber-600/40!': item.overtime,
-                            'bg-warning/40!': playlistStore.selectedUids.includes(item.uid),
-                            'opacity-50':
-                                playlistStore.clipboardMode === 'cut' &&
-                                playlistStore.clipboardItems.some((clip) => clip.uid === item.uid),
-                            'text-base-content/60': item.ad,
-                        }"
-                        @dragstart="handleRowDragStart($event, item)"
-                        @dragend="handleRowDragEnd"
-                        @mousedown="selectPlaylistRow(index, $event)"
-                        @click="onRowClick(index)"
+                    <div>
+                        {{ t('player.file') }}
+                    </div>
+                    <div class="px-2 text-center">
+                        {{ t('player.play') }}
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.duration') }}
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.in') }}
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.out') }}
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.ad') }}
+                    </div>
+                    <div class="px-2 text-center">
+                        {{ t('player.edit') }}
+                    </div>
+                    <div class="px-2 hidden 2md:block text-center">
+                        {{ t('player.delete') }}
+                    </div>
+                </div>
+
+                <!-- Native drops and drag-over indicator for row and media drags;
+             the sortable drop event of VirtualList is not used anymore. -->
+                <div
+                    id="playlist-container"
+                    ref="playlistContainer"
+                    class="min-h-0 flex-1"
+                    @dragover="onNativeDragOver"
+                    @dragleave="onNativeDragLeave"
+                    @drop="onNativeDrop"
+                >
+                    <VirtualList
+                        id="sort-container"
+                        ref="sortContainer"
+                        v-model="playlistStore.playlist"
+                        class="h-full"
+                        :data-key="'uid'"
+                        :disabled="true"
+                        wrap-tag="ul"
+                        wrap-class="relative list-none text-sm"
+                        :tableMode="false"
+                        :animation="100"
                     >
-                        <div v-if="!configStore.playout.playlist.infinit" class="px-3 text-left">
-                            {{ secondsToTime(item.begin) }}
-                        </div>
-                        <div
-                            class="flex items-center gap-1 text-left truncate"
-                            :class="{ 'handle cursor-grab': width > 768 }"
-                        >
-                            <span class="truncate">{{ item.title || filename(item.source) }}</span>
-                            <i
-                                v-if="item.audio"
-                                class="bi-music-note-beamed shrink-0"
-                                :title="`${t('player.audio')}: ${filename(item.audio)}`"
-                            />
-                        </div>
-                        <div class="text-center hover:text-base-content/70">
-                            <button class="cursor-pointer" @click="preview(item.source)">
-                                <i class="bi-play-fill" />
-                            </button>
-                        </div>
-                        <div class="text-center hidden 2md:block">{{ secToHMS(item.duration) }}</div>
-                        <div class="text-center hidden 2md:block">
-                            {{ secToHMS(item.in) }}
-                        </div>
-                        <div class="text-center hidden 2md:block">
-                            {{ secToHMS(item.out) }}
-                        </div>
-                        <div class="text-center hidden 2md:block leading-3">
-                            <input v-model="item.ad" class="checkbox checkbox-xs rounded" type="checkbox" />
-                        </div>
-                        <div class="text-center hover:text-base-content/70">
-                            <button class="cursor-pointer" @click="editItem(index)">
-                                <i class="bi-pencil-square" />
-                            </button>
-                        </div>
-                        <div
-                            class="text-center hidden 2md:block justify-center text-base-content/80 hover:text-base-content/60"
-                        >
-                            <button class="cursor-pointer" @click="deletePlaylistItem(index)">
-                                <i class="bi-x-circle-fill" />
-                            </button>
-                        </div>
-                    </li>
-                </template>
-            </VirtualList>
+                        <template #header>
+                            <div v-if="playlistStore.playlist.length === 0" class="is-empty relative">
+                                <div class="absolute text-8xl text-base-content/40 text-center w-full mt-10">
+                                    <i class="bi-box-arrow-in-down" />
+                                </div>
+                            </div>
+                        </template>
+                        <template #item="{ item, index }">
+                            <li
+                                :id="item.uid"
+                                :key="item.uid"
+                                draggable="true"
+                                class="grid grid-cols-[85px_minmax(0,1fr)_85px_85px] 2md:grid-cols-[85px_minmax(0,1fr)_85px_85px_85px_85px_85px_85px_85px] odd:bg-base-200 border-b border-base-content/20 duration-500 transition-colors py-2 select-none cursor-default"
+                                :class="{
+                                    'bg-lime-500/30!': index === activeRowIndex,
+                                    'bg-amber-600/40!': item.overtime,
+                                    'bg-warning/40!': playlistStore.selectedUids.includes(item.uid),
+                                    'opacity-50':
+                                        playlistStore.clipboardMode === 'cut' &&
+                                        playlistStore.clipboardItems.some((clip) => clip.uid === item.uid),
+                                    'text-base-content/60': item.ad,
+                                }"
+                                @dragstart="handleRowDragStart($event, item)"
+                                @dragend="handleRowDragEnd"
+                                @mousedown="selectPlaylistRow(index, $event)"
+                                @click="onRowClick(index)"
+                            >
+                                <div v-if="!configStore.playout.playlist.infinit" class="px-3 text-left">
+                                    {{ secondsToTime(item.begin) }}
+                                </div>
+                                <div
+                                    class="flex items-center gap-1 text-left truncate"
+                                    :class="{ 'handle cursor-grab': width > 768 }"
+                                >
+                                    <span class="truncate">{{ item.title || filename(item.source) }}</span>
+                                    <i
+                                        v-if="item.audio"
+                                        class="bi-music-note-beamed shrink-0"
+                                        :title="`${t('player.audio')}: ${filename(item.audio)}`"
+                                    />
+                                </div>
+                                <div class="text-center hover:text-base-content/70">
+                                    <button class="cursor-pointer" @click="preview(item.source)">
+                                        <i class="bi-play-fill" />
+                                    </button>
+                                </div>
+                                <div class="text-center hidden 2md:block">{{ secToHMS(item.duration) }}</div>
+                                <div class="text-center hidden 2md:block">
+                                    {{ secToHMS(item.in) }}
+                                </div>
+                                <div class="text-center hidden 2md:block">
+                                    {{ secToHMS(item.out) }}
+                                </div>
+                                <div class="text-center hidden 2md:block leading-3">
+                                    <input v-model="item.ad" class="checkbox checkbox-xs rounded" type="checkbox" />
+                                </div>
+                                <div class="text-center hover:text-base-content/70">
+                                    <button class="cursor-pointer" @click="editItem(index)">
+                                        <i class="bi-pencil-square" />
+                                    </button>
+                                </div>
+                                <div
+                                    class="text-center hidden 2md:block justify-center text-base-content/80 hover:text-base-content/60"
+                                >
+                                    <button class="cursor-pointer" @click="deletePlaylistItem(index)">
+                                        <i class="bi-x-circle-fill" />
+                                    </button>
+                                </div>
+                            </li>
+                        </template>
+                    </VirtualList>
+                </div>
+            </div>
         </div>
     </div>
 </template>

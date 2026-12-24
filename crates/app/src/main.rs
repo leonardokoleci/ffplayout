@@ -115,6 +115,7 @@ async fn async_main() -> Result<(), ProcessError> {
 
     set_mock_time(&ARGS.fake_time)?;
     init_globales(&pool).await?;
+    ffplayout::file::spawn_upload_pruner();
     let system = SystemStat::new();
     let shutdown = CancellationToken::new();
 

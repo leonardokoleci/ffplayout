@@ -1048,6 +1048,17 @@ impl GraphicsAutomation {
 pub struct EpgRules {
     pub enable: bool,
     pub rules: Vec<EpgRule>,
+    /// Round programme stop times up to the next interval on export.
+    pub rounding: EpgRounding,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(default)]
+pub struct EpgRounding {
+    pub enable: bool,
+    /// Rounding interval in minutes.
+    pub minutes: u32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]
@@ -1056,9 +1067,40 @@ pub struct EpgRules {
 pub struct EpgRule {
     pub id: String,
     pub enabled: bool,
+    pub kind: EpgRuleKind,
     #[serde(rename = "match")]
     pub matcher: EpgRuleMatch,
+    /// Group rules: the title of the merged EPG programme.
     pub title: String,
+    /// Add rules: the static text prepended or appended to the title.
+    pub text: String,
+    /// Add rules: where the text is placed relative to the title.
+    pub position: EpgRulePosition,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, TS, PartialEq, Eq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum EpgRuleKind {
+    /// Collapse consecutive matching items into one programme (original
+    /// behavior; rules stored before the rule kinds existed default to this).
+    #[default]
+    Group,
+    /// Remove every match of the pattern from the exported title.
+    Remove,
+    /// When the pattern matches, add the configured text to the title.
+    Add,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, TS, PartialEq, Eq)]
+#[ts(export, export_to = "playout_config.d.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum EpgRulePosition {
+    /// Add the text in front of the title.
+    Prepend,
+    /// Add the text after the title.
+    #[default]
+    Append,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, TS, PartialEq)]

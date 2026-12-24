@@ -12,41 +12,16 @@ use tokio::{
     fs,
     io::{AsyncSeekExt, AsyncWriteExt, SeekFrom},
     sync::Mutex,
+    time::{MissedTickBehavior, interval},
 };
 
 use crate::utils::errors::ServiceError;
 
-const ALLOWED_MIME_TYPES: &[&str] = &[
-    "audio/aac",
-    "audio/flac",
-    "audio/mp4",
-    "audio/mpeg",
-    "audio/ogg",
-    "audio/wav",
-    "audio/webm",
-    "image/avif",
-    "image/gif",
-    "image/heic",
-    "image/heif",
-    "image/jpeg",
-    "image/jpg",
-    "image/png",
-    "image/svg+xml",
-    "image/webp",
-    "text/csv",
-    "text/plain",
-    "text/xml",
-    "video/mp4",
-    "video/ogg",
-    "video/quicktime",
-    "video/webm",
-];
-
-pub(crate) const MAX_UPLOAD_SIZE: u64 = 4096 * 1024 * 1024;
 pub(crate) const MAX_CHUNK_SIZE: u64 = 10 * 1024 * 1024;
 pub(crate) const MAX_UPLOAD_REQUEST_SIZE: usize = MAX_CHUNK_SIZE as usize + 64 * 1024;
-const ACTIVE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const ACTIVE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const UPLOAD_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+const UPLOAD_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BATCH_ID_LENGTH: usize = 128;
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +30,14 @@ pub struct UploadStatusQuery {
     pub path: PathBuf,
     pub file_name: String,
     pub size: u64,
+    pub batch_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadAbortQuery {
+    #[serde(default)]
+    pub path: PathBuf,
+    pub file_name: String,
     pub batch_id: String,
 }
 
@@ -99,22 +82,15 @@ pub(super) fn sanitize_upload_filename(filename: &str) -> Result<String, Service
         return Err(ServiceError::BadRequest("Invalid filename".to_string()));
     }
 
-    validate_mime_type(&sanitized)?;
     Ok(sanitized)
 }
 
-fn validate_mime_type(filename: &str) -> Result<(), ServiceError> {
-    let mime_type = mime_guess::from_path(filename)
-        .first_or_octet_stream()
-        .to_string();
-
-    if ALLOWED_MIME_TYPES.contains(&mime_type.as_str()) {
-        Ok(())
-    } else {
-        Err(ServiceError::BadRequest(format!(
-            "File type '{mime_type}' is not allowed."
-        )))
+pub(super) fn validate_batch_id(batch_id: &str) -> Result<(), ServiceError> {
+    if batch_id.trim().is_empty() || batch_id.len() > MAX_BATCH_ID_LENGTH {
+        return Err(ServiceError::BadRequest("Invalid batch id".to_string()));
     }
+
+    Ok(())
 }
 
 pub(super) fn validate_upload_metadata(
@@ -126,16 +102,7 @@ pub(super) fn validate_upload_metadata(
             "Empty files cannot be uploaded".to_string(),
         ));
     }
-    if total_size > MAX_UPLOAD_SIZE {
-        return Err(ServiceError::BadRequest(format!(
-            "File size exceeds maximum allowed size of {MAX_UPLOAD_SIZE} bytes"
-        )));
-    }
-    if batch_id.trim().is_empty() || batch_id.len() > MAX_BATCH_ID_LENGTH {
-        return Err(ServiceError::BadRequest("Invalid batch id".to_string()));
-    }
-
-    Ok(())
+    validate_batch_id(batch_id)
 }
 
 pub(super) fn validate_chunk(
@@ -244,7 +211,15 @@ async fn active_upload(
         ));
     }
     if state.batch_id != batch_id {
-        if state.ranges.is_empty() && !state.finalizing {
+        // A cancelled or interrupted attempt stops sending chunks, so its last
+        // chunk activity ages past the takeover timeout. Adopting the new
+        // batch id lets the retry resume the already received ranges; a
+        // genuinely concurrent writer keeps the activity fresh and conflicts.
+        let now = Instant::now();
+        let is_stale =
+            now.saturating_duration_since(state.last_activity) >= UPLOAD_TAKEOVER_TIMEOUT;
+
+        if (state.ranges.is_empty() || is_stale) && !state.finalizing {
             state.batch_id = batch_id.to_string();
         } else {
             return Err(ServiceError::Conflict(
@@ -268,6 +243,25 @@ async fn prune_inactive_uploads() {
         *last_prune = now;
     }
 
+    prune_uploads(now).await;
+}
+
+/// Run the idle-upload prune on a timer, so abandoned partials are deleted
+/// even when no further upload requests arrive.
+pub fn spawn_upload_pruner() {
+    tokio::spawn(async move {
+        let mut ticker = interval(UPLOAD_PRUNE_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            prune_inactive_uploads().await;
+        }
+    });
+}
+
+async fn prune_uploads(now: Instant) {
     let uploads = UPLOADS
         .lock()
         .await
@@ -283,7 +277,87 @@ async fn prune_inactive_uploads() {
 
         if is_inactive {
             remove_tracked_upload(&path, &upload).await;
+            // The upload died without being finalized, so its partial data is
+            // garbage: delete it instead of leaking disk space.
+            delete_partial_files(&upload).await;
         }
+    }
+}
+
+async fn delete_partial_files(upload: &Upload) {
+    if let Err(error) = fs::remove_file(&upload.temp_file).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        error!("Failed to remove incomplete upload file: {error}");
+    }
+
+    if let Err(error) = fs::remove_file(&upload.metadata_file).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        error!("Failed to remove upload metadata: {error}");
+    }
+}
+
+pub(super) async fn abort_upload(
+    output_file: &Path,
+    batch_id: &str,
+    user_id: i32,
+) -> Result<(), ServiceError> {
+    let tracked = UPLOADS.lock().await.get(output_file).cloned();
+
+    if let Some(upload) = tracked {
+        let mut state = upload.state.lock().await;
+
+        if state.user_id != user_id {
+            return Err(ServiceError::Forbidden(
+                "Upload belongs to another user".to_string(),
+            ));
+        }
+
+        if state.finalizing {
+            // The last chunk completed and finalization owns the files.
+            return Ok(());
+        }
+
+        if state.batch_id != batch_id {
+            let is_stale = Instant::now().saturating_duration_since(state.last_activity)
+                >= UPLOAD_TAKEOVER_TIMEOUT;
+
+            if !is_stale {
+                return Err(ServiceError::Conflict(
+                    "Another upload is already writing this file".to_string(),
+                ));
+            }
+        }
+
+        state.finalizing = true;
+        drop(state);
+
+        remove_tracked_upload(output_file, &upload).await;
+    }
+
+    delete_partial_files_from(output_file).await;
+
+    Ok(())
+}
+
+/// Best-effort cleanup of the partial files derived from `output_file`,
+/// regardless of whether a tracked upload still knows them.
+async fn delete_partial_files_from(output_file: &Path) {
+    let temp_file = uploading_path(output_file);
+
+    if let Err(error) = fs::remove_file(&temp_file).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        error!("Failed to remove incomplete upload file: {error}");
+    }
+
+    let metadata_file = metadata_path(&temp_file);
+
+    if let Err(error) = fs::remove_file(&metadata_file).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        error!("Failed to remove upload metadata: {error}");
     }
 }
 
@@ -485,11 +559,7 @@ pub(super) async fn finalize_upload(
     }
 
     remove_tracked_upload(output_file, upload).await;
-    if let Err(error) = fs::remove_file(&upload.metadata_file).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        error!("Failed to remove upload metadata: {error}");
-    }
+    delete_partial_files(upload).await;
 
     Ok(())
 }
@@ -521,11 +591,15 @@ mod tests {
     fn rejects_invalid_upload_metadata_and_ranges() {
         assert!(validate_upload_metadata(0, "batch").is_err());
         assert!(validate_upload_metadata(1, "").is_err());
+        // There is no per-file size cap: huge uploads are valid metadata.
+        assert!(validate_upload_metadata(u64::MAX / 2, "batch").is_ok());
         assert!(validate_chunk(3, 3, 6, 0).is_err());
         assert!(validate_chunk(0, 4, 6, 3).is_err());
         assert!(validate_chunk(4, 7, 6, 3).is_err());
         assert!(sanitize_upload_filename("/").is_err());
-        assert!(sanitize_upload_filename("video.exe").is_err());
+        // Any file type is accepted; the extension is no longer validated.
+        assert!(sanitize_upload_filename("video.exe").is_ok());
+        assert!(sanitize_upload_filename("clip.mkv").is_ok());
     }
 
     #[test]
@@ -629,6 +703,101 @@ mod tests {
 
         fs::remove_file(&upload.temp_file).await.unwrap();
         fs::remove_file(&upload.metadata_file).await.unwrap();
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_deletes_partial_files_and_stops_tracking() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        write_upload_chunk(&upload, 0, 3, b"abc").await.unwrap();
+        assert!(fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        abort_upload(&output, "batch-a", 7).await.unwrap();
+
+        assert!(!fs::try_exists(&output).await.unwrap());
+        assert!(!fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(!fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_rejects_a_foreign_active_batch() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        write_upload_chunk(&upload, 0, 3, b"abc").await.unwrap();
+
+        assert!(matches!(
+            abort_upload(&output, "batch-b", 7).await,
+            Err(ServiceError::Conflict(_))
+        ));
+        assert!(fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(fs::try_exists(&upload.metadata_file).await.unwrap());
+
+        remove_tracked_upload(&output, &upload).await;
+        fs::remove_file(&upload.temp_file).await.unwrap();
+        fs::remove_file(&upload.metadata_file).await.unwrap();
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_deletes_orphan_files_without_a_tracked_upload() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+        let temp = uploading_path(&output);
+
+        fs::write(&temp, b"abc").await.unwrap();
+        fs::write(metadata_path(&temp), b"{}").await.unwrap();
+
+        abort_upload(&output, "batch-a", 7).await.unwrap();
+
+        assert!(!fs::try_exists(&temp).await.unwrap());
+        assert!(!fs::try_exists(metadata_path(&temp)).await.unwrap());
+
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_files_of_idle_uploads() {
+        let directory = test_directory();
+        fs::create_dir_all(&directory).await.unwrap();
+        let output = directory.join("video.mp4");
+
+        let upload = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        write_upload_chunk(&upload, 0, 3, b"abc").await.unwrap();
+
+        {
+            let mut state = upload.state.lock().await;
+            state.last_activity = Instant::now() - ACTIVE_UPLOAD_IDLE_TIMEOUT;
+        }
+
+        prune_uploads(Instant::now()).await;
+
+        assert!(!fs::try_exists(&upload.temp_file).await.unwrap());
+        assert!(!fs::try_exists(&upload.metadata_file).await.unwrap());
+        assert!(!fs::try_exists(&output).await.unwrap());
+
+        let fresh = get_or_create_upload(6, &output, "batch-a", 7)
+            .await
+            .unwrap();
+        assert!(received_ranges(&fresh).await.is_empty());
+
+        remove_tracked_upload(&output, &fresh).await;
         fs::remove_dir_all(directory).await.unwrap();
     }
 }

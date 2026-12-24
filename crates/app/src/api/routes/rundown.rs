@@ -6,8 +6,10 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::{HeaderMap, header},
 };
+use ff_engine::PlaybackControl;
 use protect_axum::authorities::AuthDetails;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
 use crate::{
     api::{
@@ -83,6 +85,22 @@ pub struct NewRundownItem {
     pub custom_filter: Option<String>,
     #[serde(default)]
     pub audio: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Payload for inserting a stop into the rundown. A stop is a black/silence
+/// block that holds the channel until the operator moves the cursor away
+/// (jump, insert, delete). `after_position` anchors the insert (`None`
+/// appends at the end).
+#[derive(Debug, Deserialize)]
+pub struct NewRundownStop {
+    #[serde(default)]
+    pub after_position: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
@@ -449,23 +467,35 @@ async fn probe_rundown_source(
     Ok((seek, out.min(duration), duration))
 }
 
-/// Interrupt the currently playing clip so a cursor change takes effect
-/// immediately. Serialized against engine replacement and live takeover the
-/// same way the playlist control commands are.
+/// Apply a rundown cursor change and interrupt the currently playing clip so
+/// the change takes effect immediately. Serialized against engine replacement
+/// and live takeover the same way the playlist control commands are.
+///
+/// While no playlist clip renders — the engine is stopped (shutdown requested)
+/// or a live takeover is on air — there is nothing to interrupt, so the update
+/// is applied directly instead of failing with a blocked navigation request.
 async fn change_cursor_and_interrupt(
-    manager: &ChannelManager,
+    playback_control: &Mutex<PlaybackControl>,
     update: impl std::future::Future<Output = Result<(), ServiceError>>,
 ) -> Result<(), ServiceError> {
-    let playback_control = manager.playback_control.lock().await;
-    let navigation = playback_control
-        .begin_navigation()
-        .map_err(|blocked| ServiceError::Conflict(format!("Navigation blocked: {blocked:?}")))?;
+    let playback_control = playback_control.lock().await;
+
+    let navigation = if playback_control.is_shutdown() || playback_control.live_active() {
+        None
+    } else {
+        Some(playback_control.begin_navigation().map_err(|blocked| {
+            ServiceError::Conflict(format!("Navigation blocked: {blocked:?}"))
+        })?)
+    };
 
     update.await?;
-    // The committed navigation request interrupts the current clip. Do not
-    // also call `skip_current`: it is consumed first and would leave the
-    // navigation request pending, which then skips the takeover clip itself.
-    navigation.commit();
+
+    if let Some(navigation) = navigation {
+        // The committed navigation request interrupts the current clip. Do not
+        // also call `skip_current`: it is consumed first and would leave the
+        // navigation request pending, which then skips the takeover clip itself.
+        navigation.commit();
+    }
 
     Ok(())
 }
@@ -568,6 +598,65 @@ pub async fn add_rundown_item(
         ad: data.ad.unwrap_or(false),
         custom_filter: data.custom_filter.unwrap_or_default(),
         audio: data.audio.unwrap_or_default(),
+        note: validated_note(data.note)?,
+        color: validated_color(data.color)?,
+        created_at: 0,
+        updated_at: None,
+    };
+
+    let inserted =
+        handles::insert_rundown_item(&state.pool, id, data.after_position, &item).await?;
+    handles::bump_rundown_revision(&state.pool, id).await?;
+
+    let queue = build_queue(&state.pool, id).await?;
+
+    queue
+        .items
+        .into_iter()
+        .find(|item| item.id == inserted.id)
+        .ok_or(ServiceError::InternalServerError)
+        .map(Json)
+}
+
+/// **Insert a stop (black/silence hold) into the rundown**
+///
+/// The stop plays black video and silence indefinitely; the playback cursor
+/// stays on it until the operator jumps to another item, inserts after it or
+/// deletes it. Stops are regular queue items and can be edited, moved and
+/// deleted like any other entry.
+///
+/// ```BASH
+/// curl -X POST http://127.0.0.1:8787/api/rundown/1/stop
+/// -H 'Content-Type: application/json' -H 'Authorization: Bearer <TOKEN>'
+/// --data '{"after_position": 3}'
+/// ```
+pub async fn add_rundown_stop(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Json(data): Json<NewRundownStop>,
+) -> Result<Json<RundownItemOut>, ServiceError> {
+    ensure_rundown_auth(&user, &details, id)?;
+
+    // Validates that the channel exists.
+    let _manager = channel_manager(&state, id).await?;
+
+    // A stop has no media and no scheduled window: the playout iterator
+    // recognizes it by its empty source and holds the cursor on it.
+    let item = RundownItem {
+        id: 0,
+        channel_id: id,
+        position: 0,
+        source: String::new(),
+        seek: 0.0,
+        out: 0.0,
+        duration: 0.0,
+        duration_audio: 0.0,
+        title: data.title,
+        ad: false,
+        custom_filter: String::new(),
+        audio: String::new(),
         note: validated_note(data.note)?,
         color: validated_color(data.color)?,
         created_at: 0,
@@ -735,7 +824,7 @@ pub async fn edit_rundown_item(
     };
 
     if interrupt {
-        change_cursor_and_interrupt(&manager, update).await?;
+        change_cursor_and_interrupt(&manager.playback_control, update).await?;
     } else {
         update.await?;
     }
@@ -836,7 +925,7 @@ pub async fn delete_rundown_item(
     };
 
     if is_head {
-        change_cursor_and_interrupt(&manager, update).await?;
+        change_cursor_and_interrupt(&manager.playback_control, update).await?;
     } else {
         update.await?;
     }
@@ -942,7 +1031,7 @@ pub async fn delete_rundown_items(
     };
 
     if is_head {
-        change_cursor_and_interrupt(&manager, update).await?;
+        change_cursor_and_interrupt(&manager.playback_control, update).await?;
     } else {
         update.await?;
     }
@@ -1020,7 +1109,7 @@ pub async fn replace_rundown_queue(
     if queue_state.head_item_id.is_some() {
         // The channel is playing from the old queue: stop the current clip
         // so the engine picks up the replacement right away.
-        change_cursor_and_interrupt(&manager, update).await?;
+        change_cursor_and_interrupt(&manager.playback_control, update).await?;
     } else {
         update.await?;
     }
@@ -1095,7 +1184,73 @@ pub async fn jump_rundown_item(
         Ok(())
     };
 
-    change_cursor_and_interrupt(&manager, update).await?;
+    change_cursor_and_interrupt(&manager.playback_control, update).await?;
 
     Ok(Json(build_queue(&state.pool, id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ff_engine::NavigationBlocked;
+
+    use super::*;
+
+    fn playback_control() -> Arc<Mutex<PlaybackControl>> {
+        Arc::new(Mutex::new(PlaybackControl::default()))
+    }
+
+    async fn applied_update() -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cursor_change_applies_while_the_engine_is_stopped() {
+        let playback_control = playback_control();
+        playback_control.lock().await.request_shutdown();
+
+        let control = playback_control.lock().await;
+        assert_eq!(
+            control.begin_navigation().map(|_| ()),
+            Err(NavigationBlocked::Busy)
+        );
+
+        change_cursor_and_interrupt(&playback_control, applied_update())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cursor_change_applies_while_live_is_on_air() {
+        let playback_control = playback_control();
+        let live = playback_control.lock().await.try_activate_live();
+        assert!(live.is_some());
+
+        let control = playback_control.lock().await;
+        assert_eq!(
+            control.begin_navigation().map(|_| ()),
+            Err(NavigationBlocked::Live)
+        );
+
+        change_cursor_and_interrupt(&playback_control, applied_update())
+            .await
+            .unwrap();
+
+        drop(live);
+    }
+
+    #[tokio::test]
+    async fn playing_clip_is_interrupted_by_the_cursor_change() {
+        let playback_control = playback_control();
+
+        change_cursor_and_interrupt(&playback_control, applied_update())
+            .await
+            .unwrap();
+
+        // The committed navigation request is not yet consumed by the playout
+        // loop, so a live takeover must still be rejected.
+        let control = playback_control.lock().await;
+        assert!(control.try_activate_live().is_none());
+    }
 }

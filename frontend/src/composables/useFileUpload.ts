@@ -21,9 +21,27 @@ interface UploadFilesOptions<T = unknown> {
     onFileComplete?: (response: T, file: globalThis.File, currentIndex: number) => void | Promise<void>
 }
 
-const DEFAULT_CHUNK_SIZE = 1024 * 512
+// Matches the backend's MAX_CHUNK_SIZE (crates/app/src/file/upload.rs): one
+// request body may carry up to 10 MiB of chunk data.
+const DEFAULT_CHUNK_SIZE = 1024 * 1024 * 10
 const DEFAULT_PARALLEL_UPLOADS = 4
 const MAX_HISTORY = 5
+
+// crypto.randomUUID only exists in secure contexts (HTTPS/localhost); the UI
+// can be reached over plain HTTP from a remote machine, so build a v4 UUID
+// from crypto.getRandomValues as a fallback.
+function newUuid(): string {
+    if (typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID()
+    }
+
+    const bytes = new Uint8Array(16)
+    crypto.getRandomValues(bytes)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
 
 export const useFileUpload = () => {
     const { errMsg } = useHelper()
@@ -34,6 +52,9 @@ export const useFileUpload = () => {
     const overallProgress = ref(0)
     const uploading = ref(false)
     const error = ref('')
+    // Set by the cancel button; workers stop pulling chunks and the batch
+    // loop stops before the next file.
+    const cancelled = ref(false)
 
     const speedHistory: number[] = []
     const uploadBatches = new Map<string, string>()
@@ -54,7 +75,12 @@ export const useFileUpload = () => {
         overallProgress.value = 0
         uploading.value = false
         error.value = ''
+        cancelled.value = false
         resetProgressTracking()
+    }
+
+    function cancelUpload() {
+        cancelled.value = true
     }
 
     function updateProgress(loadedBytes: number, fileSize: number, currentIndex: number, batchCount: number) {
@@ -92,6 +118,27 @@ export const useFileUpload = () => {
         })
     }
 
+    // Tell the server to drop a cancelled upload, so its partial data does not
+    // linger on disk. Best effort: the idle prune is the fallback cleaner.
+    async function abortUpload(
+        file: globalThis.File,
+        request: UploadRequestOptions,
+        batchId: string,
+    ) {
+        const url = new URL(request.url, window.location.origin)
+        url.searchParams.set('file_name', file.name)
+        url.searchParams.set('batch_id', batchId)
+
+        try {
+            await authFetchRaw(url, {
+                method: 'DELETE',
+                headers: request.headers,
+            })
+        } catch {
+            // Nothing to do: the server-side prune deletes stale partials anyway.
+        }
+    }
+
     async function parseResponse<T>(resp: Response, responseType: 'json' | 'text' = 'text'): Promise<T> {
         if (responseType === 'json') {
             return (await resp.json()) as T
@@ -107,7 +154,7 @@ export const useFileUpload = () => {
         const batchCount = request.batchCount || 1
         const fileSize = Number(file.size)
         const uploadKey = `${request.url}\0${file.name}\0${fileSize}\0${file.lastModified}`
-        const batchId = request.batchId || uploadBatches.get(uploadKey) || crypto.randomUUID()
+        const batchId = request.batchId || uploadBatches.get(uploadKey) || newUuid()
         uploadBatches.set(uploadKey, batchId)
         const status = await getUploadStatus(file, request, batchId)
 
@@ -133,6 +180,10 @@ export const useFileUpload = () => {
 
         async function worker() {
             while (queue.length) {
+                if (cancelled.value) {
+                    return
+                }
+
                 const nextChunk = queue.shift()
 
                 if (!nextChunk) {
@@ -174,7 +225,13 @@ export const useFileUpload = () => {
             .map(() => worker())
 
         await Promise.all(workers)
-        uploadBatches.delete(uploadKey)
+
+        if (cancelled.value) {
+            uploadBatches.delete(uploadKey)
+            await abortUpload(file, request, batchId)
+        } else {
+            uploadBatches.delete(uploadKey)
+        }
 
         return lastResponse
     }
@@ -199,9 +256,14 @@ export const useFileUpload = () => {
 
         uploading.value = true
         error.value = ''
+        cancelled.value = false
 
         try {
             for (let index = 0; index < files.length; index++) {
+                if (cancelled.value) {
+                    break
+                }
+
                 const file = files[index]
 
                 if (!file) {
@@ -243,6 +305,8 @@ export const useFileUpload = () => {
         overallProgress,
         uploading,
         error,
+        cancelled,
+        cancelUpload,
         resetUploadState,
         uploadFile,
         uploadFiles,

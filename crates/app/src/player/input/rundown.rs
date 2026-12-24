@@ -43,11 +43,16 @@ fn epoch_now() -> f64 {
 
 /// Drop queue entries whose scheduled window is already over. Returns the
 /// (possibly rebased) cursor and how many entries were skipped. Entries whose
-/// window is still running or upcoming are kept.
+/// window is still running or upcoming are kept. A stop (zero duration) is a
+/// hold barrier: fast-forwarding never skips past it.
 fn skip_overdue_windows(durations: &[f64], mut cursor: f64, now: f64) -> (f64, usize) {
     let mut skipped = 0;
 
     for &duration in durations {
+        if duration <= 0.0 {
+            break;
+        }
+
         let window_end = cursor + duration;
 
         if window_end > now {
@@ -308,6 +313,26 @@ impl RundownSource {
             // start, and the item can no longer be skipped as overdue.
             cursor = now;
         } else if self.served_head_id == state.head_item_id {
+            if queue.first().is_some_and(|entry| entry.media.source.is_empty()) {
+                // A stop holds the channel: keep serving black/silence without
+                // advancing the cursor until an operator command moves it.
+                let stop = queue.remove(0);
+                let mut node = stop.media;
+
+                node.begin = Some(day_seconds(cursor, &self.config.channel.timezone));
+                node.last_ad = self.last_node_ad;
+
+                self.prepare_node(&mut node).await;
+
+                self.current_node = node;
+
+                let pending = queue.into_iter().map(|entry| entry.media).collect();
+
+                *self.manager.current_list.lock().await = pending;
+
+                return ServeOutcome::Node(Box::new(self.current_node.clone()));
+            }
+
             // The head was already handed out, so its window has now been
             // played or skipped: move the cursor past it.
             let played = queue.remove(0);
@@ -376,7 +401,9 @@ impl RundownSource {
         let mut node = head.media;
         node.begin = Some(day_seconds(cursor, &self.config.channel.timezone));
 
-        if elapsed > 0.0 {
+        // A stop has no media to seek into: it holds regardless of how much
+        // of its (empty) window has already passed.
+        if elapsed > 0.0 && !node.source.is_empty() {
             debug!(
                 channel = self.channel_id;
                 "Rundown starts <span class=\"log-number\">{elapsed:.3}</span> seconds into the scheduled item"

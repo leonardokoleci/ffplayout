@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod local;
 pub mod selection;
+pub mod transfer;
 mod upload;
 mod watcher;
 
@@ -15,7 +16,7 @@ use crate::utils::{
 };
 use local::LocalStorage;
 pub(crate) use upload::MAX_UPLOAD_REQUEST_SIZE;
-pub use upload::{UploadStatus, UploadStatusQuery};
+pub use upload::{UploadAbortQuery, UploadStatus, UploadStatusQuery, spawn_upload_pruner};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PathObject {
@@ -26,6 +27,10 @@ pub struct PathObject {
     files: Option<Vec<VideoFile>>,
     #[serde(default)]
     pub folders_only: bool,
+    /// List every file, not only the ones with a configured media
+    /// extension.
+    #[serde(default)]
+    pub all_files: bool,
     #[serde(default)]
     pub recursive: bool,
     /// Probe ffprobe durations for the file list. Disable for fast listings
@@ -51,6 +56,7 @@ impl PathObject {
             folders: Some(vec![]),
             files: Some(vec![]),
             folders_only: false,
+            all_files: false,
             recursive: false,
             with_duration: true,
             search: String::new(),

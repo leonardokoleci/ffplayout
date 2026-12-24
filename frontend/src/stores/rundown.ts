@@ -88,6 +88,21 @@ export const useRundown = defineStore('rundown', {
             await this.fetchQueue()
         },
 
+        /** Insert a stop (black/silence hold) and return the created queue
+         * item. The stop holds the channel until the cursor is moved away. */
+        async addStop(payload: {
+            after_position?: number | null
+            title?: string
+            note?: string
+            color?: string
+        }) {
+            return await authFetch<RundownItem>(`/api/rundown/${useConfig().channels[useConfig().i]?.id}/stop`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json;charset=UTF-8', ...useAuth().authHeader },
+                body: JSON.stringify(payload),
+            })
+        },
+
         /** Insert several items in one request; the block lands consecutively
          * after `afterPosition` (-1 prepends, null appends at the end). */
         async addItems(

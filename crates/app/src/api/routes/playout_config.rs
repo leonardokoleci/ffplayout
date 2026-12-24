@@ -946,11 +946,14 @@ mod tests {
         updated.epg_rules.rules.push(crate::utils::config::EpgRule {
             id: "music".into(),
             enabled: true,
+            kind: crate::utils::config::EpgRuleKind::Group,
             matcher: crate::utils::config::EpgRuleMatch {
                 field: crate::utils::config::EpgRuleField::Path,
                 pattern: "Muzik_Shqiptare".into(),
             },
             title: "Muzik Shqiptare".into(),
+            text: String::new(),
+            position: crate::utils::config::EpgRulePosition::default(),
         });
         assert!(!requires_playout_restart(&current, &updated));
     }

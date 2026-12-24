@@ -70,13 +70,42 @@ function goUp() {
 // Anchor row for shift-range selection.
 let selectionAnchor = ''
 
-function selectFiles(item: any, event: MouseEvent) {
-    // The preview button manages its own action.
+// Toolbar toggle: in select mode a plain tap toggles an entry, so touch
+// devices and keyboard-less users can build a multi-selection to drag.
+const selectionMode = ref(false)
+
+// Folders render above files, so shift ranges follow that combined order.
+// A folder and a file cannot share a name within one folder, so plain names
+// are enough to tell the entries apart.
+function orderedEntryNames(): string[] {
+    return [
+        ...activeFolders.value.map((folder: any) => folder.name),
+        ...activeFiles.value.map((file: any) => file.name),
+    ]
+}
+
+function isFolderName(name: string): boolean {
+    return activeFolders.value.some((folder: any) => folder.name === name)
+}
+
+function selectFiles(item: any, event: MouseEvent, isFolder = false) {
+    // The preview and pin buttons manage their own actions.
     if ((event.target as HTMLElement).closest('button')) return
 
     setScope('media')
 
-    const names = activeFiles.value.map((file: any) => file.name)
+    // Select mode: a plain tap toggles the entry instead of replacing the
+    // selection (files) or opening the folder.
+    if (selectionMode.value && !(event.ctrlKey || event.metaKey || event.shiftKey)) {
+        selectionAnchor = item.name
+        mediaStore.selectedFiles = mediaStore.selectedFiles.includes(item.name)
+            ? mediaStore.selectedFiles.filter((name) => name !== item.name)
+            : [...mediaStore.selectedFiles, item.name]
+
+        return
+    }
+
+    const names = orderedEntryNames()
 
     if (event.shiftKey && selectionAnchor) {
         const from = names.indexOf(selectionAnchor)
@@ -96,9 +125,18 @@ function selectFiles(item: any, event: MouseEvent) {
         mediaStore.selectedFiles = mediaStore.selectedFiles.includes(item.name)
             ? mediaStore.selectedFiles.filter((name) => name !== item.name)
             : [...mediaStore.selectedFiles, item.name]
-    } else {
-        mediaStore.selectedFiles = [item.name]
+
+        return
     }
+
+    if (isFolder) {
+        // A plain click keeps opening the folder instead of selecting it.
+        openFolder(item)
+
+        return
+    }
+
+    mediaStore.selectedFiles = [item.name]
 }
 
 /* ---------- paths ---------- */
@@ -137,9 +175,10 @@ function openFolder(folder: any) {
     mediaStore.getTree(folderSource(folder))
 }
 
-// Ctrl+A selects every file of the active listing (folder or search
-// results), Escape clears the selection. Both only when the media list is
-// the last-clicked scope, so the playlist keeps its own shortcuts.
+// Ctrl+A selects every entry of the active listing (folders and files,
+// folder or search results), Escape clears the selection. Both only when
+// the media list is the last-clicked scope, so the playlist keeps its own
+// shortcuts.
 function onMediaKeydown(event: KeyboardEvent) {
     const target = event.target as HTMLElement | null
 
@@ -158,8 +197,10 @@ function onMediaKeydown(event: KeyboardEvent) {
     if (event.key.toLowerCase() !== 'a' || selectionScope.value !== 'media') return
 
     event.preventDefault()
-    selectionAnchor = activeFiles.value.at(-1)?.name ?? ''
-    mediaStore.selectedFiles = activeFiles.value.map((file: any) => file.name)
+    const names = orderedEntryNames()
+
+    selectionAnchor = names.at(-1) ?? ''
+    mediaStore.selectedFiles = names
 }
 
 onMounted(() => {
@@ -246,6 +287,17 @@ function handleDragStart(event: DragEvent, item: any) {
                 <i class="bi-arrow-up text-sm" />
             </button>
 
+            <button
+                type="button"
+                class="btn btn-ghost btn-square h-6 min-h-0 w-6 p-0 shrink-0"
+                :class="selectionMode ? 'text-primary' : 'text-base-content/60'"
+                :title="t('media.selectMode')"
+                :aria-pressed="selectionMode"
+                @click="selectionMode = !selectionMode"
+            >
+                <i class="bi-check2-square text-sm" />
+            </button>
+
             <nav ref="crumbNav" class="flex-1 min-w-0 overflow-x-auto [scrollbar-width:none]">
                 <ol class="flex items-center whitespace-nowrap text-xs list-none">
                     <li v-for="(crumb, index) in mediaStore.crumbs" :key="index" class="flex items-center">
@@ -306,9 +358,15 @@ function handleDragStart(event: DragEvent, item: any) {
                         <li
                             v-for="folder in activeFolders"
                             :key="folder.uid"
-                            class="group flex items-center gap-2 h-7 ps-2 pe-1 cursor-pointer odd:bg-base-content/[0.03] hover:bg-base-100/70"
+                            class="group flex items-center gap-2 h-7 ps-2 pe-1 border-l-2 select-none cursor-pointer odd:bg-base-content/[0.03] hover:bg-base-100/70"
+                            :class="
+                                mediaStore.selectedFiles.includes(folder.name)
+                                    ? 'bg-warning/30! border-warning'
+                                    : 'border-transparent'
+                            "
                             :title="folderTitle(folder)"
-                            @click="openFolder(folder)"
+                            @click="selectFiles(folder, $event, true)"
+                            @dblclick="selectionMode && openFolder(folder)"
                         >
                             <i class="bi-folder-fill w-4 shrink-0 text-center text-warning/80" />
                             <span class="truncate" :class="searching ? 'max-w-[75%]' : 'flex-1'">

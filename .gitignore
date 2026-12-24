@@ -53,8 +53,11 @@ tv-media/
 Videos
 Videos/
 # local runtime data: channel media, generated playlists, local FFmpeg builds
-/media/
-/playlists/
+/media/*
+!/media/00-assets/
+/playlists/*
+!/playlists/.gitkeep
+/public/
 /ffmpeg-nvenc12/
 *.dll
 

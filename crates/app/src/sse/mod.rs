@@ -20,6 +20,9 @@ use crate::utils::errors::ServiceError;
 #[serde(rename_all = "snake_case")]
 pub enum Endpoint {
     Playout,
+    /// On-demand events for the media browser: pushed when files or folders
+    /// change, so open browser views can refresh themselves.
+    Media,
     #[default]
     System,
 }
@@ -30,6 +33,7 @@ impl FromStr for Endpoint {
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         match input {
             "playout" => Ok(Self::Playout),
+            "media" => Ok(Self::Media),
             "system" => Ok(Self::System),
             _ => Err("Missing endpoint".to_string()),
         }
@@ -40,6 +44,7 @@ impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
             Self::Playout => write!(f, "playout"),
+            Self::Media => write!(f, "media"),
             Self::System => write!(f, "system"),
         }
     }

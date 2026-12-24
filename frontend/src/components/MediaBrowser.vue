@@ -59,33 +59,19 @@ watchDebounced(
     { debounce: 400, maxWait: 1200 },
 )
 </script>
+<!--
+    Replace ONLY the <template> of MediaBrowser with this one.
+    Keep your existing <script setup> untouched.
+-->
 <template>
     <div class="h-full flex flex-col relative bg-base-300">
         <div v-if="mediaStore.isLoading" class="h-full w-full absolute z-10 flex justify-center bg-base-100/70">
             <span class="loading loading-spinner loading-lg" />
         </div>
 
-        <div class="shrink-0 flex items-center justify-end gap-1 px-1 pt-1">
-            <button
-                class="btn btn-xs"
-                :class="showList ? 'btn-primary' : 'btn-ghost'"
-                :title="t('media.folderList')"
-                @click="toggleList"
-            >
-                <i class="bi-list-ul" />
-            </button>
-            <button
-                v-if="closable"
-                class="btn btn-xs btn-ghost"
-                :title="t('media.closeBrowser')"
-                @click="emit('close')"
-            >
-                <i class="bi-x-lg" />
-            </button>
-        </div>
-
-        <div class="shrink-0 px-1 pt-1">
-            <label class="input input-sm flex items-center gap-1 w-full">
+        <!-- One compact row: search + list toggle + close (saves ~35px of height) -->
+        <div class="shrink-0 flex items-center gap-1 p-1">
+            <label class="input input-sm flex items-center gap-1 flex-1 min-w-0">
                 <i class="bi-search text-base-content/50" />
                 <input v-model="searchTerm" type="search" class="grow min-w-0" :placeholder="t('media.search')" />
                 <button
@@ -93,18 +79,37 @@ watchDebounced(
                     type="button"
                     class="cursor-pointer text-base-content/60 hover:text-base-content"
                     :title="t('media.clearSearch')"
+                    :aria-label="t('media.clearSearch')"
                     @click="searchTerm = ''"
                 >
                     <i class="bi-x" />
                 </button>
             </label>
+            <button
+                class="btn btn-sm shrink-0"
+                :class="showList ? 'btn-primary' : 'btn-ghost'"
+                :title="t('media.folderList')"
+                :aria-label="t('media.folderList')"
+                @click="toggleList"
+            >
+                <i class="bi-list-ul" />
+            </button>
+            <button
+                v-if="closable"
+                class="btn btn-sm btn-ghost shrink-0"
+                :title="t('media.closeBrowser')"
+                :aria-label="t('media.closeBrowser')"
+                @click="emit('close')"
+            >
+                <i class="bi-x-lg" />
+            </button>
         </div>
 
         <div class="flex-1 min-h-0 flex flex-col">
             <!-- Drives and quick access take only the space their content
-                 needs (capped at half the column) and scroll internally when
-                 many folders are pinned; the folder list gets the rest -->
-            <MediaQuickAccess compact class="shrink-0 min-h-0 max-h-1/2 overflow-y-auto" />
+                 needs (capped at half the column, and ~5rem on short screens)
+                 and scroll internally; the folder list gets the rest -->
+            <MediaQuickAccess compact class="shrink-0 min-h-0 max-h-1/2 short:max-h-20 overflow-y-auto" />
             <MediaBrowseList v-if="showList" :preview="preview" class="flex-1 min-h-0" />
         </div>
     </div>

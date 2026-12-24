@@ -1,0 +1,4 @@
+# Migration files are checksummed by sqlx at compile time; enforce LF so a
+# checkout on any platform cannot change their bytes and break existing
+# databases with "migration was previously applied but has been modified".
+migrations/*.sql text eol=lf

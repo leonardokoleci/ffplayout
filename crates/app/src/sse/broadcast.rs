@@ -163,6 +163,7 @@ impl Broadcaster {
                     };
                 }
                 Endpoint::System => {}
+                Endpoint::Media => {}
             }
         }
 
@@ -170,6 +171,44 @@ impl Broadcaster {
             return;
         }
 
+        self.remove_dead_clients(failed_clients).await;
+    }
+
+    /// Pushes an on-demand media-change event to the media stream clients of
+    /// one channel. Clients with a closed queue are removed, so open browser
+    /// views can refresh themselves whenever files or folders change.
+    pub async fn notify_media_change(&self, channel_id: i32) {
+        let clients = {
+            let inner = self.inner.lock().await;
+            inner.clients.clone()
+        };
+        let message = json!({ "event": "media_change" }).to_string();
+        let mut failed_clients = Vec::new();
+
+        for client in &clients {
+            if client.endpoint != Endpoint::Media || client.manager.id != channel_id {
+                continue;
+            }
+
+            if !try_send_event(
+                &client.sender,
+                Event::default().event("media").data(message.clone()),
+            ) {
+                failed_clients.push(client.sender.clone());
+            }
+        }
+
+        if failed_clients.is_empty() {
+            return;
+        }
+
+        self.remove_dead_clients(failed_clients).await;
+    }
+
+    async fn remove_dead_clients(
+        &self,
+        failed_clients: Vec<mpsc::Sender<Result<Event, Infallible>>>,
+    ) {
         let mut inner = self.inner.lock().await;
         inner.clients.retain(|client| {
             let remove = failed_clients

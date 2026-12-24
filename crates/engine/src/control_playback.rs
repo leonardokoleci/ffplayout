@@ -88,12 +88,12 @@ impl PlaybackControl {
     }
 
     #[cfg(any(feature = "tokio", test))]
-    pub(crate) fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.notify_activity();
     }
 
-    pub(crate) fn is_shutdown(&self) -> bool {
+    pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
     }
 

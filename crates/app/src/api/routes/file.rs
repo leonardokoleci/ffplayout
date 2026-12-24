@@ -20,8 +20,10 @@ use crate::{
     },
     db::{handles, models::Role},
     file::{
-        MoveObject, PathObject, UploadStatus, UploadStatusQuery, local, norm_abs_path,
+        MoveObject, PathObject, UploadAbortQuery, UploadStatus, UploadStatusQuery, local,
+        norm_abs_path,
         selection::{BrowseRequest, Listing, SelectionMediaInfo},
+        transfer::{self, TransferKind, TransferSnapshot},
     },
     player::utils::import::import_file,
     utils::errors::ServiceError,
@@ -48,6 +50,17 @@ pub struct MediaInfoBatchRequest {
 #[derive(Debug, Deserialize)]
 pub struct MediaFavoriteRequest {
     path: String,
+}
+
+/// Request body for starting a background copy/move/delete job.
+#[derive(Debug, Deserialize)]
+pub struct TransferRequest {
+    pub kind: String,
+    pub source: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub recursive: bool,
 }
 
 /// ### File Operations
@@ -216,6 +229,7 @@ pub async fn add_dir(
     .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
 
     manager.storage.mkdir(&data).await?;
+    state.broadcaster.notify_media_change(id).await;
 
     Ok(StatusCode::OK)
 }
@@ -246,7 +260,49 @@ pub async fn move_rename(
     .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
 
     match manager.storage.rename(&data).await {
-        Ok(obj) => Ok(Json(obj)),
+        Ok(obj) => {
+            state.broadcaster.notify_media_change(id).await;
+
+            Ok(Json(obj))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// **Copy File/Folder**
+///
+/// Copies a file or folder (recursively) to the target path. A target that
+/// points to an existing folder copies the source into that folder.
+///
+/// ```BASH
+/// curl -X POST http://127.0.0.1:8787/api/file/1/copy -H 'Content-Type: application/json'
+/// -d '{"source": "<SOURCE>", "target": "<TARGET>"}' -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn copy(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Json(data): Json<MoveObject>,
+) -> Result<Json<MoveObject>, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+
+    let manager = {
+        let guard = state.controller.read().await;
+        guard.get(id)
+    }
+    .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
+
+    match manager.storage.copy(&data).await {
+        Ok(obj) => {
+            state.broadcaster.notify_media_change(id).await;
+
+            Ok(Json(obj))
+        }
         Err(e) => Err(e),
     }
 }
@@ -279,7 +335,11 @@ pub async fn remove(
     let recursive = data.recursive;
 
     match manager.storage.remove(&data.source, recursive).await {
-        Ok(_) => Ok(StatusCode::OK),
+        Ok(_) => {
+            state.broadcaster.notify_media_change(id).await;
+
+            Ok(StatusCode::OK)
+        }
         Err(e) => Err(e),
     }
 }
@@ -334,7 +394,43 @@ pub async fn upload_file(
     }
     .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
 
-    manager.storage.upload(payload, &obj.path, user.id).await?;
+    let finalized = manager.storage.upload(payload, &obj.path, user.id).await?;
+
+    if finalized {
+        state.broadcaster.notify_media_change(id).await;
+    }
+
+    Ok(StatusCode::OK)
+}
+
+/// **Abort Upload**
+///
+/// Cancel a started upload and delete its partial data.
+///
+/// ```BASH
+/// curl -X DELETE 'http://127.0.0.1:8787/api/file/1/upload?path=folder&file_name=file.mp4&batch_id=<ID>' \
+/// -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn upload_abort(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Query(query): Query<UploadAbortQuery>,
+) -> Result<StatusCode, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+
+    let manager = {
+        let guard = state.controller.read().await;
+        guard.get(id)
+    }
+    .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
+
+    manager.storage.upload_abort(&query, user.id).await?;
 
     Ok(StatusCode::OK)
 }
@@ -474,6 +570,128 @@ pub async fn remove_media_favorite(
     user.ensure_channel_or_admin(id)?;
 
     handles::delete_media_favorite(&state.pool, user.id, id, &data.path).await?;
+
+    Ok(StatusCode::OK)
+}
+
+/// **Start Background Transfer**
+///
+/// Starts a copy, move or delete as a background job and returns its
+/// snapshot. Progress is available through the status endpoints, cancellation
+/// through the cancel endpoint.
+///
+/// ```BASH
+/// curl -X POST http://127.0.0.1:8787/api/file/1/transfer -H 'Content-Type: application/json'
+/// -d '{"kind": "copy", "source": "<SOURCE>", "target": "<TARGET>"}' -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn start_transfer(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+    Json(data): Json<TransferRequest>,
+) -> Result<Json<TransferSnapshot>, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+
+    let kind = match data.kind.as_str() {
+        "copy" => TransferKind::Copy,
+        "move" => TransferKind::Move,
+        "delete" => TransferKind::Delete,
+        other => {
+            return Err(ServiceError::BadRequest(format!(
+                "Unknown transfer kind '{other}'"
+            )));
+        }
+    };
+
+    let manager = {
+        let guard = state.controller.read().await;
+        guard.get(id)
+    }
+    .ok_or_else(|| ServiceError::BadRequest(format!("Channel {id} not found!")))?;
+
+    let root = manager.storage.root.read().await.clone();
+    let snapshot = transfer::start_transfer(
+        &root,
+        id,
+        user.id,
+        kind,
+        &data.source,
+        data.target.as_deref(),
+        data.recursive,
+    )
+    .await?;
+
+    Ok(Json(snapshot))
+}
+
+/// **Transfer Status**
+///
+/// Snapshot of one background transfer job.
+///
+/// ```BASH
+/// curl -X GET http://127.0.0.1:8787/api/file/1/transfer/<JOB_ID> -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn transfer_status(
+    State(_state): State<AppState>,
+    Path((id, job_id)): Path<(i32, String)>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+) -> Result<Json<TransferSnapshot>, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+
+    let snapshot = transfer::transfer_snapshot(&job_id, id).await?;
+
+    Ok(Json(snapshot))
+}
+
+/// **All Transfer Statuses**
+///
+/// Snapshots of all known background transfer jobs, for restoring the
+/// progress panel after a page reload.
+pub async fn transfer_status_all(
+    State(_state): State<AppState>,
+    Path(id): Path<i32>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+) -> Result<Json<Vec<TransferSnapshot>>, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+
+    Ok(Json(transfer::transfer_snapshots(id).await))
+}
+
+/// **Cancel Transfer**
+///
+/// Requests cancellation of a running background transfer.
+///
+/// ```BASH
+/// curl -X POST http://127.0.0.1:8787/api/file/1/transfer/<JOB_ID>/cancel -H 'Authorization: Bearer <TOKEN>'
+/// ```
+pub async fn cancel_transfer(
+    State(_state): State<AppState>,
+    Path((id, job_id)): Path<(i32, String)>,
+    user: AuthUser,
+    details: AuthDetails<Role>,
+) -> Result<StatusCode, ServiceError> {
+    ensure_any_authority(
+        &details,
+        &[&Role::GlobalAdmin, &Role::ChannelAdmin, &Role::User],
+    )?;
+    user.ensure_channel_or_admin(id)?;
+
+    transfer::cancel_transfer(&job_id, user.id).await?;
 
     Ok(StatusCode::OK)
 }

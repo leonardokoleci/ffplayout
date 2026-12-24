@@ -4,18 +4,44 @@ export type Audio = { volume: number, loudness_scope: "all" | "live" | "off", co
 
 export type EncodingSource = "hls_variant" | "stream" | "encode";
 
-export type EpgRule = { id: string, enabled: boolean, match: EpgRuleMatch, title: string, };
+export type EpgRounding = { enable: boolean, 
+/**
+ * Rounding interval in minutes.
+ */
+minutes: number, };
+
+export type EpgRule = { id: string, enabled: boolean, kind: EpgRuleKind, match: EpgRuleMatch, 
+/**
+ * Group rules: the title of the merged EPG programme.
+ */
+title: string, 
+/**
+ * Add rules: the static text prepended or appended to the title.
+ */
+text: string, 
+/**
+ * Add rules: where the text is placed relative to the title.
+ */
+position: EpgRulePosition, };
 
 export type EpgRuleField = "basename" | "path" | "title";
 
+export type EpgRuleKind = "group" | "remove" | "add";
+
 export type EpgRuleMatch = { field: EpgRuleField, pattern: string, };
+
+export type EpgRulePosition = "prepend" | "append";
 
 /**
  * Per-channel EPG grouping rules. These are export-only: consecutive media
  * items matching the same enabled rule are collapsed into one programme with
  * the rule title (see the EPG export in the player).
  */
-export type EpgRules = { enable: boolean, rules: Array<EpgRule>, };
+export type EpgRules = { enable: boolean, rules: Array<EpgRule>, 
+/**
+ * Round programme stop times up to the next interval on export.
+ */
+rounding: EpgRounding, };
 
 export type General = { stop_threshold: number, };
 

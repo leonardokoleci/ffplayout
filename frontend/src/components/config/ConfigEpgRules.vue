@@ -6,15 +6,19 @@ import { useI18n } from 'vue-i18n'
 import { confirmDialog } from '@/composables/confirm'
 import { useConfig } from '@/stores/config'
 import { useIndex } from '@/stores/index'
-import type { EpgRule, EpgRules, EpgRuleField } from '@/types/playout_config'
+import type { EpgRule, EpgRules, EpgRuleField, EpgRuleKind, EpgRulePosition } from '@/types/playout_config'
 
 const { t } = useI18n()
 const configStore = useConfig()
 const indexStore = useIndex()
 
 const fields: EpgRuleField[] = ['basename', 'path', 'title']
+const kinds: EpgRuleKind[] = ['remove', 'add', 'group']
+const positions: EpgRulePosition[] = ['prepend', 'append']
 
-const rules = ref<EpgRules>({ enable: false, rules: [] })
+const defaultRounding = () => ({ enable: false, minutes: 5 })
+
+const rules = ref<EpgRules>({ enable: false, rounding: defaultRounding(), rules: [] })
 const saved = ref('')
 const busy = ref(false)
 const search = ref('')
@@ -34,7 +38,9 @@ function serialize() {
 const dirty = computed(() => serialize() !== saved.value)
 
 function loadFromStore() {
-    const source = cloneDeep(configStore.playout?.epg_rules ?? { enable: false, rules: [] })
+    const source = cloneDeep(configStore.playout?.epg_rules ?? { enable: false, rounding: defaultRounding(), rules: [] })
+    // configs saved before rounding existed have no value for it
+    if (!source.rounding) source.rounding = defaultRounding()
     // ids are internal: never ask the user to type them
     for (const rule of source.rules) if (!rule.id?.trim()) rule.id = newId()
     rules.value = source
@@ -61,8 +67,11 @@ function addRule() {
     rules.value.rules.push({
         id: newId(),
         enabled: true,
+        kind: 'remove',
         match: { field: 'basename', pattern: '' },
         title: '',
+        text: '',
+        position: 'append',
     })
 
     // focus the new pattern input
@@ -138,7 +147,7 @@ function onDragEnd() {
 
 /* ---------- validation ---------- */
 
-type RuleIssue = { pattern?: string; title?: string }
+type RuleIssue = { pattern?: string; title?: string; text?: string }
 
 const ruleIssues = computed<RuleIssue[]>(() =>
     rules.value.rules.map((rule) => {
@@ -151,12 +160,29 @@ const ruleIssues = computed<RuleIssue[]>(() =>
                 issue.pattern = t('epgRules.issueRegexShort')
             }
         }
-        if (!rule.title.trim()) issue.title = t('epgRules.issueTitleShort')
+
+        if (rule.kind === 'group' && !rule.title.trim()) issue.title = t('epgRules.issueTitleShort')
+
+        if (rule.kind === 'add' && !rule.text.trim()) issue.text = t('epgRules.issueTextShort')
+
         return issue
     }),
 )
 
-const issueCount = computed(() => ruleIssues.value.filter((i) => i.pattern || i.title).length)
+const issueCount = computed(() =>
+    ruleIssues.value.filter((i) => i.pattern || i.title || i.text).length + (roundingIssue.value ? 1 : 0),
+)
+
+/* ---------- rounding ---------- */
+
+const roundingIssue = computed(() => {
+    const minutes = Number(rules.value.rounding?.minutes)
+
+    return (
+        !!rules.value.rounding?.enable &&
+        (!Number.isFinite(minutes) || minutes < 1 || minutes > 1440 || Math.round(minutes) !== minutes)
+    )
+})
 
 /* ---------- tester ---------- */
 
@@ -166,12 +192,55 @@ const sampleValues = computed<Record<EpgRuleField, string>>(() => {
     return { path, basename, title: basename.replace(/\.[^.]+$/, '') }
 })
 
+/** The exported title for the sample: remove rules strip every match, then
+ * every matching add rule prepends or appends its text. */
+const transformedTitle = computed(() => {
+    if (!sample.value.trim()) return ''
+
+    let title = sampleValues.value.title
+
+    for (const rule of rules.value.rules) {
+        if (!rule.enabled || rule.kind !== 'remove' || !rule.match.pattern.trim()) continue
+
+        try {
+            title = title.replace(new RegExp(rule.match.pattern, 'g'), '')
+        } catch {
+            // Invalid patterns are surfaced by the validation, not here.
+        }
+    }
+
+    title = title.replace(/\s{2,}/g, ' ').trim()
+
+    for (const rule of rules.value.rules) {
+        if (!rule.enabled || rule.kind !== 'add' || !rule.match.pattern.trim() || !rule.text.trim()) continue
+
+        try {
+            if (new RegExp(rule.match.pattern).test(sampleValues.value[rule.match.field])) {
+                title =
+                    rule.position === 'prepend'
+                        ? `${rule.text.trim()} ${title}`.trim()
+                        : `${title} ${rule.text.trim()}`.trim()
+            }
+        } catch {
+            // Invalid patterns are surfaced by the validation, not here.
+        }
+    }
+
+    return title
+})
+
 const matchedIndex = computed(() => {
     if (!sample.value.trim()) return -1
+
     return rules.value.rules.findIndex((rule) => {
-        if (!rule.enabled || !rule.match.pattern.trim()) return false
+        if (!rule.enabled || rule.kind !== 'group' || !rule.match.pattern.trim() || !rule.title.trim()) {
+            return false
+        }
+
         try {
-            return new RegExp(rule.match.pattern).test(sampleValues.value[rule.match.field])
+            return new RegExp(rule.match.pattern).test(
+                rule.match.field === 'title' ? transformedTitle.value : sampleValues.value[rule.match.field],
+            )
         } catch {
             return false
         }
@@ -184,9 +253,12 @@ const visible = computed(() => {
     const q = search.value.trim().toLowerCase()
     const all = rules.value.rules.map((rule, index) => ({ rule, index }))
     if (!q) return all
-    return all.filter(
-        ({ rule }) => rule.match.pattern.toLowerCase().includes(q) || rule.title.toLowerCase().includes(q),
-    )
+
+    return all.filter(({ rule }) => {
+        const haystack = `${rule.match.pattern} ${rule.title} ${rule.text}`.toLowerCase()
+
+        return haystack.includes(q)
+    })
 })
 
 const activeCount = computed(() => rules.value.rules.filter((r) => r.enabled).length)
@@ -199,11 +271,18 @@ async function save() {
 
     const payload: EpgRules = {
         enable: rules.value.enable,
+        rounding: {
+            enable: rules.value.rounding?.enable ?? false,
+            minutes: Math.max(0, Math.round(Number(rules.value.rounding?.minutes) || 0)),
+        },
         rules: rules.value.rules.map((rule: EpgRule) => ({
             id: rule.id.trim(),
             enabled: rule.enabled,
+            kind: rule.kind ?? 'group',
             match: { field: rule.match.field, pattern: rule.match.pattern },
             title: rule.title.trim(),
+            text: (rule.text ?? '').trim(),
+            position: rule.position ?? 'append',
         })),
     }
 
@@ -251,6 +330,30 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dirtyGuard))
         </label>
         <p class="text-sm mt-1 mb-2 text-base-content/70">{{ t('epgRules.enableHelp') }}</p>
         <p class="text-sm mb-5 text-base-content/70">{{ t('epgRules.example') }}</p>
+
+        <!-- Programme time rounding -->
+        <div class="rounded-box border border-base-300 bg-base-200/40 p-3 mb-5">
+            <label class="flex items-center gap-3">
+                <input v-model="rules.rounding.enable" type="checkbox" class="toggle" />
+                <span class="font-medium">{{ t('epgRules.roundingEnable') }}</span>
+            </label>
+            <div v-if="rules.rounding.enable" class="flex flex-wrap items-center gap-2 mt-3">
+                <span class="text-sm text-base-content/70">{{ t('epgRules.roundingInterval') }}</span>
+                <input
+                    v-model="rules.rounding.minutes"
+                    type="number"
+                    min="1"
+                    max="1440"
+                    step="1"
+                    class="input input-sm w-24"
+                    :class="{ 'input-error': roundingIssue }"
+                    :aria-label="t('epgRules.roundingInterval')"
+                />
+                <span class="text-sm text-base-content/70">{{ t('epgRules.roundingUnit') }}</span>
+            </div>
+            <p v-if="roundingIssue" class="mt-1 text-xs text-error">{{ t('epgRules.roundingIssue') }}</p>
+            <p class="text-sm mt-1 text-base-content/70">{{ t('epgRules.roundingHelp') }}</p>
+        </div>
 
         <!-- Toolbar -->
         <div class="flex flex-wrap items-center gap-2 mb-3">
@@ -304,6 +407,9 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dirtyGuard))
                         : t('epgRules.testNone')
                 }}
             </p>
+            <p v-if="sample.trim()" class="text-sm mt-1 text-base-content/70">
+                {{ t('epgRules.testTitle', { title: transformedTitle || '—' }) }}
+            </p>
         </div>
 
         <!-- Empty states -->
@@ -320,14 +426,15 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dirtyGuard))
         <!-- Column header (desktop) -->
         <div
             v-if="visible.length"
-            class="hidden lg:grid gap-2 px-2 pb-1 text-xs text-base-content/60 lg:grid-cols-[1.5rem_2rem_2.5rem_9rem_minmax(0,1fr)_minmax(0,1fr)_auto]"
+            class="hidden lg:grid gap-2 px-2 pb-1 text-xs text-base-content/60 lg:grid-cols-[1.5rem_2rem_2.5rem_8rem_8rem_minmax(0,1fr)_minmax(0,1fr)_auto]"
         >
             <span />
             <span>#</span>
             <span />
+            <span>{{ t('epgRules.kind') }}</span>
             <span>{{ t('epgRules.field') }}</span>
             <span>{{ t('epgRules.pattern') }}</span>
-            <span>{{ t('epgRules.ruleTitle') }}</span>
+            <span>{{ t('epgRules.ruleValue') }}</span>
             <span class="w-16" />
         </div>
 
@@ -338,7 +445,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dirtyGuard))
                 :key="rule.id"
                 class="grid items-start gap-2 rounded-box border bg-base-100 p-2 transition-colors
                        grid-cols-[1.5rem_2.5rem_minmax(0,1fr)_auto]
-                       lg:grid-cols-[1.5rem_2rem_2.5rem_9rem_minmax(0,1fr)_minmax(0,1fr)_auto]"
+                       lg:grid-cols-[1.5rem_2rem_2.5rem_8rem_8rem_minmax(0,1fr)_minmax(0,1fr)_auto]"
                 :class="[
                     matchedIndex === index ? 'border-success bg-success/10' : 'border-base-300',
                     !rule.enabled && 'opacity-60',
@@ -370,19 +477,19 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dirtyGuard))
                     <input v-model="rule.enabled" type="checkbox" class="toggle toggle-sm" />
                 </label>
 
-                <!-- field -->
+                <!-- kind -->
                 <select
-                    v-model="rule.match.field"
-                    class="select select-sm w-full col-start-3 lg:col-start-auto"
-                    :aria-label="t('epgRules.field')"
+                    v-model="rule.kind"
+                    class="select select-sm w-24 col-start-3 lg:col-start-4 lg:w-full"
+                    :aria-label="t('epgRules.kind')"
                 >
-                    <option v-for="field in fields" :key="field" :value="field">
-                        {{ fieldLabel(field) }}
+                    <option v-for="kind in kinds" :key="kind" :value="kind">
+                        {{ t(`epgRules.kind${kind[0]!.toUpperCase()}${kind.slice(1)}`) }}
                     </option>
                 </select>
 
                 <!-- actions -->
-                <div class="flex h-8 items-center justify-end gap-0.5 row-start-1 col-start-4 lg:row-start-auto lg:col-start-7">
+                <div class="flex h-8 items-center justify-end gap-0.5 row-start-1 col-start-4 lg:col-start-8">
                     <button
                         type="button"
                         class="btn btn-ghost btn-xs"
@@ -422,15 +529,28 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dirtyGuard))
                     </div>
                 </div>
 
+                <!-- field (remove rules act on the title, so they need no field) -->
+                <select
+                    v-if="rule.kind !== 'remove'"
+                    v-model="rule.match.field"
+                    class="select select-sm w-28 grow col-span-2 col-start-3 row-start-2
+                           lg:col-span-1 lg:col-start-5 lg:row-start-1 lg:w-full"
+                    :aria-label="t('epgRules.field')"
+                >
+                    <option v-for="field in fields" :key="field" :value="field">
+                        {{ fieldLabel(field) }}
+                    </option>
+                </select>
+
                 <!-- pattern -->
-                <div class="col-span-4 lg:col-span-1 lg:col-start-5 lg:row-start-1">
+                <div class="col-span-4 row-start-3 lg:col-span-1 lg:col-start-6 lg:row-start-1">
                     <input
                         v-model="rule.match.pattern"
                         data-pattern-input
                         type="text"
                         class="input input-sm w-full font-mono"
                         :class="{ 'input-error': ruleIssues[index]?.pattern }"
-                        :placeholder="t('epgRules.pattern')"
+                        :placeholder="rule.kind === 'remove' ? t('epgRules.patternRemove') : t('epgRules.pattern')"
                         :aria-label="t('epgRules.pattern')"
                         spellcheck="false"
                     />
@@ -439,19 +559,45 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', dirtyGuard))
                     </p>
                 </div>
 
-                <!-- title -->
-                <div class="col-span-4 lg:col-span-1 lg:col-start-6 lg:row-start-1">
-                    <input
-                        v-model="rule.title"
-                        type="text"
-                        class="input input-sm w-full"
-                        :class="{ 'input-error': ruleIssues[index]?.title }"
-                        :placeholder="t('epgRules.ruleTitle')"
-                        :aria-label="t('epgRules.ruleTitle')"
-                    />
-                    <p v-if="ruleIssues[index]?.title" class="mt-0.5 text-xs text-error">
-                        {{ ruleIssues[index]?.title }}
-                    </p>
+                <!-- value: group title, or add text with position -->
+                <div class="col-span-4 row-start-4 lg:col-span-1 lg:col-start-7 lg:row-start-1">
+                    <template v-if="rule.kind === 'group'">
+                        <input
+                            v-model="rule.title"
+                            type="text"
+                            class="input input-sm w-full"
+                            :class="{ 'input-error': ruleIssues[index]?.title }"
+                            :placeholder="t('epgRules.ruleTitle')"
+                            :aria-label="t('epgRules.ruleTitle')"
+                        />
+                        <p v-if="ruleIssues[index]?.title" class="mt-0.5 text-xs text-error">
+                            {{ ruleIssues[index]?.title }}
+                        </p>
+                    </template>
+                    <template v-else-if="rule.kind === 'add'">
+                        <div class="flex gap-2">
+                            <input
+                                v-model="rule.text"
+                                type="text"
+                                class="input input-sm w-full"
+                                :class="{ 'input-error': ruleIssues[index]?.text }"
+                                :placeholder="t('epgRules.ruleText')"
+                                :aria-label="t('epgRules.ruleText')"
+                            />
+                            <select
+                                v-model="rule.position"
+                                class="select select-sm w-28"
+                                :aria-label="t('epgRules.position')"
+                            >
+                                <option v-for="pos in positions" :key="pos" :value="pos">
+                                    {{ t(`epgRules.position${pos[0]!.toUpperCase()}${pos.slice(1)}`) }}
+                                </option>
+                            </select>
+                        </div>
+                        <p v-if="ruleIssues[index]?.text" class="mt-0.5 text-xs text-error">
+                            {{ ruleIssues[index]?.text }}
+                        </p>
+                    </template>
                 </div>
             </li>
         </ul>
